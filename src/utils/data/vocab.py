@@ -152,7 +152,6 @@ class Vocab:
 
     def unknown_tokens(self, tokens: Iterable[str]) -> List[str]:
         missing = sorted(set(token for token in tokens if token not in self._token_to_id))
-
         return missing
 
     def token_counts(self, tokens: Iterable[str]) -> Dict[str, int]:
@@ -172,7 +171,7 @@ class Vocab:
             'metadata': metadata or {},
         }
         with vocab_path.open('w', encoding='utf-8') as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
+            json.dump(payload, handle, indent=4, sort_keys=True)
 
     @classmethod
     def load(cls, path: str) -> 'Vocab':
@@ -198,11 +197,11 @@ class Vocab:
         tokens.extend([f'X{i}' for i in range(1, config.max_variables + 1)])
         tokens.extend([f'INT_{i}' for i in range(-effective_int_range, effective_int_range + 1)])
 
-        tokens.extend(['ZERO', 'SIGN_POS', 'SIGN_NEG'])
+        if getattr(config, 'keep_zero_token', False):
+            tokens.append('ZERO')
 
-        mantissa_max = 10 ** config.mantissa_digits
-        tokens.extend([f'MANT_{i:0{config.mantissa_digits}d}' for i in range(mantissa_max)])
-        tokens.extend([f'EXP_{e}' for e in range(-config.max_exponent, config.max_exponent + 1)])
+        num_bins = int(getattr(config, 'num_bins', 64))
+        tokens.extend([f'BIN_{i}' for i in range(num_bins)])
 
         return cls(tokens)
 

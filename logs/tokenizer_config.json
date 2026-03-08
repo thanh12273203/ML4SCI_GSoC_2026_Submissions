@@ -1,0 +1,19 @@
+{
+    "artifacts_dir": "artifacts",
+    "binning_strategy": "quantile",
+    "eps": 1e-12,
+    "flatten_associative_ops": false,
+    "include_attention_mask": true,
+    "int_range": 20,
+    "keep_zero_token": false,
+    "mantissa_digits": 4,
+    "max_exponent": 20,
+    "max_variables": 10,
+    "num_bins": 64,
+    "num_samples_per_equation": 64,
+    "output_format": "jsonl_gz",
+    "random_seed": 0,
+    "shard_size": 10000,
+    "use_div_as_pow_neg1": true,
+    "use_shared_bins": true
+}

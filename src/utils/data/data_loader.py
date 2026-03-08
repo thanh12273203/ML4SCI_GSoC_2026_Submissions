@@ -35,7 +35,6 @@ def summarize_csv_schema(csv_path: str, max_variables: int = 10) -> Dict[str, An
         'has_data_path_column': any(col in columns for col in ('data_path', 'DataPath', 'path')),
         'has_data_file_id_column': any(col in columns for col in ('data_file_id', 'Filename', 'file_id')),
     }
-
     return summary
 
 
@@ -178,7 +177,6 @@ class SampleTableReader:
         table = np.vstack(reservoir)
         x = table[:, :num_variables].astype(np.float64, copy=False)
         y = table[:, num_variables].astype(np.float64, copy=False)
-
         return x, y
 
     def _read_parquet(
@@ -205,7 +203,6 @@ class SampleTableReader:
         values = frame.iloc[:, : num_variables + 1].to_numpy(dtype=np.float64)
         x = values[:, :num_variables]
         y = values[:, num_variables]
-
         return x, y
 
 
@@ -229,7 +226,7 @@ class DatasetPacker:
         record: EquationRecord,
         x_scaled: np.ndarray,
         y_scaled: np.ndarray,
-        exponent_histogram: Dict[str, int],
+        numeric_token_histogram: Dict[str, int],
     ) -> List[str]:
         tokens = ['<BOS>', f'<META_K_{record.num_variables}>']
 
@@ -237,23 +234,26 @@ class DatasetPacker:
             tokens.append('<SAMPLE>')
             for var_idx in range(record.num_variables):
                 tokens.append(f'<X{var_idx + 1}>')
-                float_tokens = self.float_tokenizer.encode_float(float(x_scaled[row_idx, var_idx]))
+                float_tokens = self.float_tokenizer.encode_float(
+                    value=float(x_scaled[row_idx, var_idx]),
+                    field_name=f'X{var_idx + 1}',
+                )
                 tokens.extend(float_tokens)
                 for token in float_tokens:
-                    if token.startswith('EXP_'):
-                        exponent_histogram[token] = exponent_histogram.get(token, 0) + 1
+                    numeric_token_histogram[token] = numeric_token_histogram.get(token, 0) + 1
 
             tokens.append('<Y>')
-            y_tokens = self.float_tokenizer.encode_float(float(y_scaled[row_idx]))
+            y_tokens = self.float_tokenizer.encode_float(
+                value=float(y_scaled[row_idx]),
+                field_name='Y',
+            )
             tokens.extend(y_tokens)
             for token in y_tokens:
-                if token.startswith('EXP_'):
-                    exponent_histogram[token] = exponent_histogram.get(token, 0) + 1
+                numeric_token_histogram[token] = numeric_token_histogram.get(token, 0) + 1
 
             tokens.append('<SAMPLE_END>')
 
         tokens.append('<EOS>')
-
         return tokens
 
     def build_example(
@@ -261,14 +261,19 @@ class DatasetPacker:
         record: EquationRecord,
         num_samples: int,
         seed: int,
-        exponent_histogram: Dict[str, int],
+        numeric_token_histogram: Dict[str, int],
     ) -> Dict[str, Any]:
         x_raw, y_raw = self.sample_reader.get_samples(record, num_samples=num_samples, seed=seed)
         scaling = self.float_tokenizer.build_scaling(record, x=x_raw, y=y_raw)
         x_scaled = self.float_tokenizer.scale_x(x_raw, scaling)
         y_scaled = self.float_tokenizer.scale_y(y_raw, scaling)
 
-        encoder_tokens = self.build_encoder_tokens(record, x_scaled, y_scaled, exponent_histogram)
+        encoder_tokens = self.build_encoder_tokens(
+            record=record,
+            x_scaled=x_scaled,
+            y_scaled=y_scaled,
+            numeric_token_histogram=numeric_token_histogram,
+        )
         decoder_tokens = self.expression_tokenizer.tokenize(record)
         missing_encoder = self.vocab.unknown_tokens(encoder_tokens)
         missing_decoder = self.vocab.unknown_tokens(decoder_tokens)
@@ -321,7 +326,7 @@ class DatasetPacker:
 
         encoder_lengths = []
         decoder_lengths = []
-        exponent_histogram = {}
+        numeric_token_histogram = {}
         scaling_summary = {}
 
         for idx, record in enumerate(selected_records):
@@ -330,7 +335,7 @@ class DatasetPacker:
                 record=record,
                 num_samples=num_samples,
                 seed=example_seed,
-                exponent_histogram=exponent_histogram,
+                numeric_token_histogram=numeric_token_histogram,
             )
             shard.append(example)
             encoder_lengths.append(len(example['encoder_input_ids']))
@@ -351,10 +356,9 @@ class DatasetPacker:
             'num_shards': shard_index,
             'encoder_length': _distribution_stats(encoder_lengths),
             'decoder_length': _distribution_stats(decoder_lengths),
-            'exponent_histogram': dict(sorted(exponent_histogram.items())),
+            'numeric_token_histogram': dict(sorted(numeric_token_histogram.items())),
             'scaling_summary': scaling_summary,
         }
-
         return stats
 
     def _write_shard(self, shard: Sequence[Dict[str, Any]], output_dir: Path, shard_index: int) -> None:
@@ -392,7 +396,6 @@ def get_git_commit_hash() -> Optional[str]:
         return None
     
     commit = result.stdout.strip()
-
     return commit or None
 
 
@@ -407,7 +410,7 @@ def save_reproducibility_artifacts(
 
     config.save_json(str(logs_path / 'tokenizer_config.json'))
     with (logs_path / 'formula_audit_report.json').open('w', encoding='utf-8') as handle:
-        json.dump(formula_audit_report, handle, indent=2, sort_keys=True)
+        json.dump(formula_audit_report, handle, indent=4, sort_keys=True)
 
     payload = {
         'git_commit_hash': get_git_commit_hash(),
@@ -415,7 +418,7 @@ def save_reproducibility_artifacts(
         'extra': extra or {},
     }
     with (logs_path / 'run_metadata.json').open('w', encoding='utf-8') as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
+        json.dump(payload, handle, indent=4, sort_keys=True)
 
 
 def _distribution_stats(values: Sequence[int]) -> Dict[str, float]:
@@ -423,7 +426,6 @@ def _distribution_stats(values: Sequence[int]) -> Dict[str, float]:
         return {'count': 0, 'min': 0, 'max': 0, 'mean': 0.0}
     
     arr = np.asarray(values, dtype=np.float64)
-    
     return {
         'count': int(arr.size),
         'min': int(np.min(arr)),

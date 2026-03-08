@@ -78,7 +78,7 @@ def main() -> None:
     stats_path = logs_dir / 'dataset_pack_stats.json'
     logs_dir.mkdir(parents=True, exist_ok=True)
     with stats_path.open('w', encoding='utf-8') as handle:
-        json.dump(stats, handle, indent=2, sort_keys=True)
+        json.dump(stats, handle, indent=4, sort_keys=True)
 
     audit_path = logs_dir / 'formula_audit_report.json'
     if audit_path.exists():
@@ -87,7 +87,7 @@ def main() -> None:
     else:
         audit_report = audit_formulas(records=records, tokenizer=expression_tokenizer, fail_on_error=True)
         with audit_path.open('w', encoding='utf-8') as handle:
-            json.dump(audit_report, handle, indent=2, sort_keys=True)
+            json.dump(audit_report, handle, indent=4, sort_keys=True)
 
     save_reproducibility_artifacts(
         config=config,

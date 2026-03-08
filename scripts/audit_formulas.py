@@ -25,7 +25,7 @@ def main() -> None:
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open('w', encoding='utf-8') as handle:
-        json.dump(report, handle, indent=2, sort_keys=True)
+        json.dump(report, handle, indent=4, sort_keys=True)
 
     print(f"Wrote formula audit report to: {output_path}")
     print(f"Functions: {', '.join(report['functions'])}")
