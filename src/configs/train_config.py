@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from typing import Dict
 
 
 @dataclass
@@ -21,5 +22,6 @@ class TrainConfig:
     pin_memory: bool = False
 
     @classmethod
-    def from_dict(cls, d: dict):
+    def from_dict(cls, d: Dict):
         return cls(**d)
+    

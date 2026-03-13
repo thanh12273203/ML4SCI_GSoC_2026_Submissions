@@ -111,3 +111,4 @@ class LARS(Optimizer):
             self.apply_adaptive_lrs(weight_decays)
             
             return self.optim.step(*args, **kwargs)
+        
