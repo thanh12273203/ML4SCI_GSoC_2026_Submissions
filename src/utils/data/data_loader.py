@@ -220,8 +220,16 @@ class DatasetPacker:
         self.expression_tokenizer = expression_tokenizer
         self.float_tokenizer = float_tokenizer
         self.sample_reader = sample_reader
+        self.bos_token = '<BOS>'
+        self.eos_token = '<EOS>'
+        self.sep_token = '<SEP>'
+        self.pred_token = '[PRED]'
+        self.bos_token_id = self.vocab.token_to_id(self.bos_token)
+        self.eos_token_id = self.vocab.token_to_id(self.eos_token)
+        self.sep_token_id = self.vocab.token_to_id(self.sep_token)
+        self.pred_token_id = self.vocab.token_to_id(self.pred_token)
 
-    def build_encoder_tokens(
+    def build_sample_view_tokens(
         self,
         record: EquationRecord,
         x_scaled: np.ndarray,
@@ -256,6 +264,119 @@ class DatasetPacker:
         tokens.append('<EOS>')
         return tokens
 
+    def build_sample_tokens(self, sample_view_tokens: Sequence[str]) -> List[str]:
+        if (
+            len(sample_view_tokens) < 2
+            or sample_view_tokens[0] != self.bos_token
+            or sample_view_tokens[-1] != self.eos_token
+        ):
+            raise ValueError("sample_view_tokens must start with <BOS> and end with <EOS>.")
+
+        return list(sample_view_tokens[1:-1])
+
+    def build_jepa_tokens(
+        self,
+        sample_tokens: Sequence[str],
+        formula_tokens: Sequence[str],
+    ) -> List[str]:
+        if len(formula_tokens) < 2 or formula_tokens[0] != '<BOS>' or formula_tokens[-1] != '<EOS>':
+            raise ValueError("formula_tokens must start with <BOS> and end with <EOS>.")
+
+        serialized_formula_tokens = list(formula_tokens[1:])
+        return [self.bos_token, *sample_tokens, self.pred_token, *serialized_formula_tokens]
+
+    def build_symreg_tokens(
+        self,
+        sample_tokens: Sequence[str],
+        formula_tokens: Sequence[str],
+    ) -> List[str]:
+        if len(formula_tokens) < 2 or formula_tokens[0] != '<BOS>' or formula_tokens[-1] != '<EOS>':
+            raise ValueError("formula_tokens must start with <BOS> and end with <EOS>.")
+
+        serialized_formula_tokens = list(formula_tokens[1:])
+        return [self.bos_token, *sample_tokens, self.sep_token, *serialized_formula_tokens]
+
+    def _validate_packed_tokens(
+        self,
+        packed_tokens: Sequence[str],
+        boundary_token: str,
+        task_mode: str,
+    ) -> int:
+        if len(packed_tokens) < 4:
+            raise ValueError(f"{task_mode} packed sequence is unexpectedly short.")
+        if packed_tokens[0] != self.bos_token:
+            raise ValueError(f"{task_mode} packed sequence must start with {self.bos_token}.")
+        if packed_tokens[-1] != self.eos_token:
+            raise ValueError(f"{task_mode} packed sequence must end with {self.eos_token}.")
+
+        boundary_count = packed_tokens.count(boundary_token)
+        if boundary_count != 1:
+            raise ValueError(f"{task_mode} packed sequence must contain exactly one {boundary_token} token.")
+
+        boundary_position = packed_tokens.index(boundary_token)
+        if boundary_position <= 0:
+            raise ValueError(f"{task_mode} packed sequence must place sample tokens before {boundary_token}.")
+        if boundary_position >= len(packed_tokens) - 2:
+            raise ValueError(f"{task_mode} packed sequence must place formula tokens after {boundary_token}.")
+
+        return boundary_position
+
+    def _build_causal_contract(
+        self,
+        packed_tokens: Sequence[str],
+        boundary_token: str,
+        task_mode: str,
+    ) -> Dict[str, Any]:
+        boundary_position = self._validate_packed_tokens(
+            packed_tokens=packed_tokens,
+            boundary_token=boundary_token,
+            task_mode=task_mode,
+        )
+        input_ids = self.vocab.encode_tokens(packed_tokens)
+        attention_mask = [1] * len(input_ids)
+
+        labels = [-100] * len(input_ids)
+        formula_loss_mask = [0] * len(input_ids)
+        formula_token_mask = [0] * len(input_ids)
+
+        formula_start_position = boundary_position + 1
+        formula_end_position = len(input_ids) - 1
+        if input_ids[-1] == self.eos_token_id:
+            formula_end_position -= 1
+
+        if formula_end_position < formula_start_position:
+            raise ValueError(
+                f"{task_mode} packed sequence must contain at least one formula token after {boundary_token} once a trailing <EOS> is excluded."
+            )
+
+        for position in range(formula_start_position, formula_end_position + 1):
+            formula_token_mask[position] = 1
+
+        for position in range(len(input_ids) - 1):
+            next_position = position + 1
+            next_token_is_formula = formula_start_position <= next_position <= len(input_ids) - 1
+            if next_token_is_formula:
+                labels[position] = input_ids[next_position]
+                formula_loss_mask[position] = 1
+
+        contract = {
+            'task_mode': task_mode,
+            'input_ids': input_ids,
+            'attention_mask': attention_mask,
+            'labels': labels,
+            'formula_loss_mask': formula_loss_mask,
+            'formula_token_mask': formula_token_mask,
+            'formula_start_position': formula_start_position,
+            'formula_end_position': formula_end_position,
+        }
+
+        if task_mode == 'jepa':
+            contract['pred_position'] = boundary_position
+        else:
+            contract['separator_position'] = boundary_position
+
+        return contract
+
     def build_example(
         self,
         record: EquationRecord,
@@ -268,23 +389,42 @@ class DatasetPacker:
         x_scaled = self.float_tokenizer.scale_x(x_raw, scaling)
         y_scaled = self.float_tokenizer.scale_y(y_raw, scaling)
 
-        encoder_tokens = self.build_encoder_tokens(
+        sample_view_tokens = self.build_sample_view_tokens(
             record=record,
             x_scaled=x_scaled,
             y_scaled=y_scaled,
             numeric_token_histogram=numeric_token_histogram,
         )
-        decoder_tokens = self.expression_tokenizer.tokenize(record)
-        missing_encoder = self.vocab.unknown_tokens(encoder_tokens)
-        missing_decoder = self.vocab.unknown_tokens(decoder_tokens)
-        if missing_encoder or missing_decoder:
+        sample_tokens = self.build_sample_tokens(sample_view_tokens=sample_view_tokens)
+        formula_tokens = self.expression_tokenizer.tokenize(record)
+        jepa_tokens = self.build_jepa_tokens(
+            sample_tokens=sample_tokens,
+            formula_tokens=formula_tokens,
+        )
+        symreg_tokens = self.build_symreg_tokens(
+            sample_tokens=sample_tokens,
+            formula_tokens=formula_tokens,
+        )
+        missing_sample = self.vocab.unknown_tokens(sample_view_tokens)
+        missing_formula = self.vocab.unknown_tokens(formula_tokens)
+        missing_jepa = self.vocab.unknown_tokens(jepa_tokens)
+        missing_symreg = self.vocab.unknown_tokens(symreg_tokens)
+        if missing_sample or missing_formula or missing_jepa or missing_symreg:
             raise ValueError(
                 f"Unknown tokens for equation {record.equation_id}. "
-                f"Encoder: {missing_encoder[:5]}, Decoder: {missing_decoder[:5]}"
+                f"Sample: {missing_sample[:5]}, Formula: {missing_formula[:5]}, JEPA: {missing_jepa[:5]}, SYMREG: {missing_symreg[:5]}"
             )
 
-        encoder_input_ids = self.vocab.encode_tokens(encoder_tokens)
-        decoder_ids = self.vocab.encode_tokens(decoder_tokens)
+        jepa_contract = self._build_causal_contract(
+            packed_tokens=jepa_tokens,
+            boundary_token=self.pred_token,
+            task_mode='jepa',
+        )
+        symreg_contract = self._build_causal_contract(
+            packed_tokens=symreg_tokens,
+            boundary_token=self.sep_token,
+            task_mode='symreg',
+        )
 
         variable_map = {name: f"X{i}" for i, name in enumerate(record.variable_names, start=1)}
         example = {
@@ -292,13 +432,9 @@ class DatasetPacker:
             'num_variables': record.num_variables,
             'variable_name_map': variable_map,
             'scaling': scaling,
-            'encoder_input_ids': encoder_input_ids,
-            'decoder_input_ids': decoder_ids[:-1],
-            'decoder_target_ids': decoder_ids[1:],
+            'jepa': jepa_contract,
+            'symreg': symreg_contract,
         }
-        if self.config.include_attention_mask:
-            example['encoder_attention_mask'] = [1] * len(encoder_input_ids)
-            example['decoder_attention_mask'] = [1] * len(example['decoder_input_ids'])
 
         return example
 
@@ -324,8 +460,8 @@ class DatasetPacker:
         shard = []
         shard_index = 0
 
-        encoder_lengths = []
-        decoder_lengths = []
+        jepa_lengths = []
+        symreg_lengths = []
         numeric_token_histogram = {}
         scaling_summary = {}
 
@@ -338,8 +474,8 @@ class DatasetPacker:
                 numeric_token_histogram=numeric_token_histogram,
             )
             shard.append(example)
-            encoder_lengths.append(len(example['encoder_input_ids']))
-            decoder_lengths.append(len(example['decoder_target_ids']))
+            jepa_lengths.append(len(example['jepa']['input_ids']))
+            symreg_lengths.append(len(example['symreg']['input_ids']))
             scaling_summary[record.equation_id] = example['scaling']
 
             if len(shard) >= shard_size:
@@ -354,8 +490,8 @@ class DatasetPacker:
         stats = {
             'num_examples': len(selected_records),
             'num_shards': shard_index,
-            'encoder_length': _distribution_stats(encoder_lengths),
-            'decoder_length': _distribution_stats(decoder_lengths),
+            'jepa_input_length': _distribution_stats(jepa_lengths),
+            'symreg_input_length': _distribution_stats(symreg_lengths),
             'numeric_token_histogram': dict(sorted(numeric_token_histogram.items())),
             'scaling_summary': scaling_summary,
         }
@@ -378,7 +514,6 @@ class DatasetPacker:
             
             shard_path = output_dir / f'shard_{shard_index:04d}.pt'
             torch.save(list(shard), shard_path)
-
             return
 
         raise ValueError(f"Unsupported output format: {self.config.output_format}")

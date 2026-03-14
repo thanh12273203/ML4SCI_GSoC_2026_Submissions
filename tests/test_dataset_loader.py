@@ -71,20 +71,44 @@ def test_dataset_packer_subset_builds_valid_sequences():
     assert len(all_examples) == 3
 
     example = all_examples[0]
-    encoder_tokens = vocab.decode_ids(example['encoder_input_ids'])
-    decoder_input_tokens = vocab.decode_ids(example['decoder_input_ids'])
-    decoder_target_tokens = vocab.decode_ids(example['decoder_target_ids'])
+    jepa_example = example['jepa']
+    symreg_example = example['symreg']
+    jepa_tokens = vocab.decode_ids(jepa_example['input_ids'])
+    symreg_tokens = vocab.decode_ids(symreg_example['input_ids'])
 
-    assert encoder_tokens[0] == '<BOS>'
-    assert encoder_tokens[-1] == '<EOS>'
-    assert '<SAMPLE>' in encoder_tokens
-    assert '<SAMPLE_END>' in encoder_tokens
-    assert '<Y>' in encoder_tokens
-    assert any(token.startswith('<X') for token in encoder_tokens)
+    assert '[PRED]' in vocab.tokens
+    assert jepa_tokens[0] == '<BOS>'
+    assert jepa_tokens[-1] == '<EOS>'
+    assert jepa_tokens.count('[PRED]') == 1
+    pred_index = jepa_tokens.index('[PRED]')
+    assert '<SAMPLE>' in jepa_tokens[:pred_index]
+    assert '<SAMPLE_END>' in jepa_tokens[:pred_index]
+    assert '<Y>' in jepa_tokens[:pred_index]
+    assert any(token.startswith('<X') for token in jepa_tokens[:pred_index])
+    assert jepa_example['task_mode'] == 'jepa'
+    assert jepa_example['pred_position'] == pred_index
+    assert len(jepa_example['input_ids']) == len(jepa_example['attention_mask'])
+    assert len(jepa_example['input_ids']) == len(jepa_example['labels'])
+    assert len(jepa_example['input_ids']) == len(jepa_example['formula_loss_mask'])
+    assert len(jepa_example['input_ids']) == len(jepa_example['formula_token_mask'])
+    assert sum(jepa_example['formula_token_mask']) >= 1
+    assert sum(jepa_example['formula_loss_mask']) >= sum(jepa_example['formula_token_mask'])
 
-    assert decoder_input_tokens[0] == '<BOS>'
-    assert decoder_target_tokens[-1] == '<EOS>'
-    assert len(decoder_input_tokens) == len(decoder_target_tokens)
-    assert example['decoder_input_ids'][1:] == example['decoder_target_ids'][:-1]
+    assert symreg_example['task_mode'] == 'symreg'
+    assert symreg_tokens[0] == '<BOS>'
+    assert symreg_tokens[-1] == '<EOS>'
+    assert symreg_tokens.count('<SEP>') == 1
+    sep_index = symreg_tokens.index('<SEP>')
+    assert '<SAMPLE>' in symreg_tokens[:sep_index]
+    assert '<SAMPLE_END>' in symreg_tokens[:sep_index]
+    assert '<Y>' in symreg_tokens[:sep_index]
+    assert any(token.startswith('<X') for token in symreg_tokens[:sep_index])
+    assert len(symreg_example['input_ids']) == len(symreg_example['attention_mask'])
+    assert len(symreg_example['input_ids']) == len(symreg_example['labels'])
+    assert len(symreg_example['input_ids']) == len(symreg_example['formula_loss_mask'])
+    assert len(symreg_example['input_ids']) == len(symreg_example['formula_token_mask'])
+    assert symreg_example['separator_position'] == sep_index
+    assert sum(symreg_example['formula_token_mask']) >= 1
+    assert sum(symreg_example['formula_loss_mask']) >= sum(symreg_example['formula_token_mask'])
 
     shutil.rmtree(output_root)

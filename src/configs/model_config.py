@@ -11,7 +11,6 @@ class TransformerConfig:
     num_layers: int = 6
     num_heads: int = 8
     embed_dim: int = 256
-    feedforward_dim: int = 1024
     dropout: float = 0.1
     task_mode: str = 'symreg'
 

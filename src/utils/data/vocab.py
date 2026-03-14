@@ -186,7 +186,7 @@ class Vocab:
         effective_int_range = config.int_range if int_range is None else int_range
         tokens = []
 
-        tokens.extend(['<PAD>', '<BOS>', '<EOS>', '<SEP>', '<MASK>'])
+        tokens.extend(['<PAD>', '<BOS>', '<EOS>', '<SEP>', '<MASK>', '[PRED]'])
         tokens.extend(['<SAMPLE>', '<SAMPLE_END>', '<Y>'])
         tokens.extend([f'<X{i}>' for i in range(1, config.max_variables + 1)])
         tokens.extend([f'<META_K_{i}>' for i in range(1, config.max_variables + 1)])

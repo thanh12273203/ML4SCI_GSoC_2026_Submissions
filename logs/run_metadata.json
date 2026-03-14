@@ -7,8 +7,6 @@
         "include_attention_mask": true,
         "int_range": 20,
         "keep_zero_token": false,
-        "mantissa_digits": 4,
-        "max_exponent": 20,
         "max_variables": 10,
         "num_bins": 64,
         "num_samples_per_equation": 64,
@@ -57,14 +55,14 @@
                 "v10_low",
                 "v10_high"
             ],
-            "csv_path": "\\\\?\\C:\\Users\\Dell\\Python\\ML4SCI_GSoC_2026_Submissions\\data\\FeynmanEquations.csv",
+            "csv_path": "data\\FeynmanEquations.csv",
             "has_data_file_id_column": true,
             "has_data_path_column": false,
             "max_variables_observed": 9,
             "num_records": 100,
             "num_rows": 130
         },
-        "vocab_size": 160
+        "vocab_size": 161
     },
-    "git_commit_hash": "78e135f1c8ac2be873c56708f233b50599c4b153"
+    "git_commit_hash": "89c8e4776c017abbd61afe7e6ac7a68b8e83821a"
 }

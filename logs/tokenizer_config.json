@@ -6,8 +6,6 @@
     "include_attention_mask": true,
     "int_range": 20,
     "keep_zero_token": false,
-    "mantissa_digits": 4,
-    "max_exponent": 20,
     "max_variables": 10,
     "num_bins": 64,
     "num_samples_per_equation": 64,
