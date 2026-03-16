@@ -3,7 +3,7 @@ import gzip
 import json
 import random
 import subprocess
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -13,6 +13,13 @@ import sympy as sp
 from .tokenizer import ExpressionTokenizer, FloatTokenizer
 from .vocab import EquationRecord, Vocab, load_equation_records
 from ...configs import TokenizerConfig
+
+
+@dataclass(frozen=True)
+class _DelimitedFileIndex:
+    path: Path
+    offsets: np.ndarray
+    expected_cols: int
 
 
 def summarize_csv_schema(csv_path: str, max_variables: int = 10) -> Dict[str, Any]:
@@ -95,6 +102,7 @@ def audit_formulas(
 class SampleTableReader:
     def __init__(self, data_root: Optional[str] = None) -> None:
         self.data_root = Path(data_root) if data_root is not None else None
+        self._delimited_index_cache = {}
 
     def resolve_data_file(self, record: EquationRecord) -> Path:
         candidates = []
@@ -144,40 +152,81 @@ class SampleTableReader:
         num_samples: int,
         seed: int,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        rng = random.Random(seed)
-        reservoir = []
-        valid_rows = 0
         expected_cols = num_variables + 1
-
-        with path.open('r', encoding='utf-8') as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-
-                values = np.fromstring(line, sep=' ', dtype=np.float64)
-                if values.size == 0:
-                    values = np.fromstring(line, sep=',', dtype=np.float64)
-                if values.size < expected_cols:
-                    continue
-                if values.size > expected_cols:
-                    values = values[:expected_cols]
-
-                valid_rows += 1
-                if len(reservoir) < num_samples:
-                    reservoir.append(values)
-                else:
-                    swap_idx = rng.randint(0, valid_rows - 1)
-                    if swap_idx < num_samples:
-                        reservoir[swap_idx] = values
-
-        if not reservoir:
+        # Build a one-time line-offset index per file so repeated dataset items
+        # can sample rows by seek instead of rescanning the whole table.
+        file_index = self._get_delimited_index(path=path, expected_cols=expected_cols)
+        if file_index.offsets.size == 0:
             raise ValueError(f"No valid numeric rows found in sample table: {path}")
 
-        table = np.vstack(reservoir)
+        rng = random.Random(seed)
+        sample_count = min(num_samples, int(file_index.offsets.size))
+        if sample_count == int(file_index.offsets.size):
+            selected_offsets = [int(offset) for offset in file_index.offsets]
+        else:
+            selected_indices = rng.sample(range(int(file_index.offsets.size)), sample_count)
+            selected_offsets = sorted(int(file_index.offsets[index]) for index in selected_indices)
+
+        rows = []
+        with path.open('r', encoding='utf-8') as handle:
+            for offset in selected_offsets:
+                handle.seek(offset)
+                line = handle.readline()
+                values = self._parse_delimited_line(line=line, expected_cols=expected_cols)
+                if values is None:
+                    raise ValueError(
+                        f"Indexed row could not be parsed when sampling {path} at offset {offset}."
+                    )
+                rows.append(values)
+
+        table = np.vstack(rows)
         x = table[:, :num_variables].astype(np.float64, copy=False)
         y = table[:, num_variables].astype(np.float64, copy=False)
         return x, y
+
+    def _get_delimited_index(self, path: Path, expected_cols: int) -> _DelimitedFileIndex:
+        cache_key = (str(path.resolve()), expected_cols)
+        cached_index = self._delimited_index_cache.get(cache_key)
+        if cached_index is not None:
+            return cached_index
+
+        indexed_file = self._index_delimited_file(path=path, expected_cols=expected_cols)
+        self._delimited_index_cache[cache_key] = indexed_file
+        return indexed_file
+
+    def _index_delimited_file(self, path: Path, expected_cols: int) -> _DelimitedFileIndex:
+        offsets = []
+        with path.open('r', encoding='utf-8') as handle:
+            while True:
+                offset = handle.tell()
+                line = handle.readline()
+                if line == '':
+                    break
+
+                values = self._parse_delimited_line(line=line, expected_cols=expected_cols)
+                if values is not None:
+                    offsets.append(offset)
+
+        return _DelimitedFileIndex(
+            path=path,
+            offsets=np.asarray(offsets, dtype=np.int64),
+            expected_cols=expected_cols,
+        )
+
+    def _parse_delimited_line(self, line: str, expected_cols: int) -> Optional[np.ndarray]:
+        stripped_line = line.strip()
+        if stripped_line == '':
+            return None
+
+        values = np.fromstring(stripped_line, sep=' ', dtype=np.float64)
+        if values.size == 0:
+            values = np.fromstring(stripped_line, sep=',', dtype=np.float64)
+        if values.size < expected_cols:
+            return None
+        if values.size > expected_cols:
+            values = values[:expected_cols]
+
+        return values
 
     def _read_parquet(
         self,
