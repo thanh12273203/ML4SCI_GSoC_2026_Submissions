@@ -28,7 +28,7 @@ class BinSpec:
         Number of bins.
     strategy: str
         Binning strategy name, e.g. `quantile` or `uniform`.
-    fitted_on: Optional[str]
+    fitted_on: str, optional
         Free-form provenance text describing which values were used to fit bins.
     """
     edges: np.ndarray
@@ -376,10 +376,6 @@ class FloatTokenizer:
         y: Optional[np.ndarray] = None,
         y_domain: Optional[Tuple[float, float]] = None,
     ) -> Dict[str, object]:
-        """
-        Build per-variable scaling parameters and optionally fit bins.
-        """
-
         x_params = []
         for var_index in range(record.num_variables):
             domain = record.variable_domains[var_index] if var_index < len(record.variable_domains) else None
@@ -426,11 +422,11 @@ class FloatTokenizer:
         ----------
         values: np.ndarray
             Values used to fit bins.
-        strategy: Optional[str]
+        strategy: str, optional
             One of `quantile` or `uniform`. Defaults to tokenizer strategy.
-        num_bins: Optional[int]
+        num_bins: str, optional
             Number of bins. Defaults to tokenizer `num_bins`.
-        fitted_on: Optional[str]
+        fitted_on: str, optional
             Optional provenance tag.
 
         Returns

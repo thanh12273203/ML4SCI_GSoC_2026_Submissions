@@ -42,11 +42,11 @@ class LLMTrainer(Trainer):
         train_dataset: Dataset,
         val_dataset: Dataset,
         test_dataset: Optional[Dataset] = None,
-        task_mode: str = 'jepa',
         device: Optional[Union[torch.device, int]] = None,
         metric: Optional[Callable] = None,
         config: Optional[TrainConfig] = None,
         # Parameters below can override config if supplied explicitly
+        task_mode: str = 'jepa',
         batch_size: Optional[int] = None,
         criterion: Optional[Dict[str, Any]] = None,
         optimizer: Optional[Dict[str, Any]] = None,
@@ -75,8 +75,6 @@ class LLMTrainer(Trainer):
             Validation dataset yielding packed example dictionaries.
         test_dataset: Optional[Dataset]
             Test dataset yielding packed example dictionaries.
-        task_mode: str
-            One of `'jepa'` or `'symreg'`.
         device: Optional[Union[torch.device, int]]
             Device used for training.
         metric: Optional[Callable]
@@ -84,6 +82,8 @@ class LLMTrainer(Trainer):
             the supervised formula region is used.
         config: Optional[TrainConfig]
             Training configuration object.
+        task_mode: str
+            One of `'jepa'` or `'symreg'`.
         batch_size: Optional[int]
             Batch size override.
         criterion: Optional[Dict[str, Any]]

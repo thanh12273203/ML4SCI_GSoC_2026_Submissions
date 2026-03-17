@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+CONFIG_PATH="${1:-./configs/JEPA_pretraining.yaml}"
+CHECKPOINT_PATH="${2:-}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+cd "${REPO_ROOT}"
+
+export PYTHONPATH=.
+
+COMMAND=(
+    python ./scripts/train.py
+    --config-path "${CONFIG_PATH}"
+)
+
+if [[ -n "${CHECKPOINT_PATH}" ]]; then
+    COMMAND+=(
+        --checkpoint-path "${CHECKPOINT_PATH}"
+    )
+fi
+
+"${COMMAND[@]}"

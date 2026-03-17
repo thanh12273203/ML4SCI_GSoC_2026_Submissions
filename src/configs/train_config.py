@@ -4,6 +4,7 @@ from typing import Dict
 
 @dataclass
 class TrainConfig:
+    task_mode: str = 'symreg'
     batch_size: int = 8
     criterion: dict = field(default_factory=lambda: {'name': 'cross_entropy_loss', 'kwargs': {}})
     optimizer: dict = field(default_factory=lambda: {'name': 'adam', 'kwargs': {'lr': 1e-3, 'eps': 1e-4}})

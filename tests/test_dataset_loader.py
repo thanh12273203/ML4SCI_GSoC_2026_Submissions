@@ -4,6 +4,7 @@ import json
 import shutil
 import uuid
 from pathlib import Path
+from typing import Tuple
 
 from src.configs import TokenizerConfig
 from src.utils.data import (
@@ -29,14 +30,9 @@ def _load_jsonl_gz(path: Path):
                 yield json.loads(line)
 
 
-def _write_split_fixture(root: Path) -> Path:
-    split_dirs = {
-        'train': root / 'train',
-        'val': root / 'val',
-        'test': root / 'test',
-    }
-    for split_dir in split_dirs.values():
-        split_dir.mkdir(parents=True, exist_ok=True)
+def _write_split_fixture(root: Path) -> Tuple[Path, Path]:
+    data_dir = root / 'data'
+    data_dir.mkdir(parents=True, exist_ok=True)
 
     rows = [
         {
@@ -75,15 +71,14 @@ def _write_split_fixture(root: Path) -> Path:
         writer.writerows(rows)
 
     for row in rows:
-        split_name = row['equation_id'].split('_', 1)[1]
-        data_path = split_dirs[split_name] / row['data_file_id']
+        data_path = data_dir / row['data_file_id']
         with data_path.open('w', encoding='utf-8') as handle:
             for value in range(24):
                 x_value = float(value) / 4.0
                 y_value = x_value + 1.0
                 handle.write(f'{x_value:.3f} {y_value:.3f}\n')
 
-    return csv_path
+    return csv_path, data_dir
 
 
 def _build_test_vocab(config: TokenizerConfig) -> Vocab:
@@ -187,22 +182,22 @@ def test_dataset_packer_subset_builds_valid_sequences() -> None:
 def test_build_datasets_constructs_equation_level_splits() -> None:
     root = _make_test_root()
     try:
-        csv_path = _write_split_fixture(root)
+        csv_path, data_dir = _write_split_fixture(root)
         config = TokenizerConfig(
             max_variables=4,
             num_samples_per_equation=5,
             int_range=8,
+            random_seed=0,
         )
         vocab = _build_test_vocab(config=config)
 
         train_dataset, val_dataset, test_dataset = build_datasets(
             csv_path=str(csv_path),
-            train_data_root=str(root / 'train'),
-            val_data_root=str(root / 'val'),
-            test_data_root=str(root / 'test'),
+            data_dir=str(data_dir),
             config=config,
             vocab=vocab,
             task_mode='jepa',
+            split_ratio=(0.34, 0.33, 0.33),
         )
 
         assert all(
@@ -212,62 +207,61 @@ def test_build_datasets_constructs_equation_level_splits() -> None:
         assert len(train_dataset) == 1
         assert len(val_dataset) == 1
         assert len(test_dataset) == 1
-        assert {record.equation_id for record in train_dataset.records} == {'eq_train'}
-        assert {record.equation_id for record in val_dataset.records} == {'eq_val'}
-        assert {record.equation_id for record in test_dataset.records} == {'eq_test'}
+        split_ids = [
+            {record.equation_id for record in train_dataset.records},
+            {record.equation_id for record in val_dataset.records},
+            {record.equation_id for record in test_dataset.records},
+        ]
+        assert len(split_ids[0] & split_ids[1]) == 0
+        assert len(split_ids[0] & split_ids[2]) == 0
+        assert len(split_ids[1] & split_ids[2]) == 0
+        assert split_ids[0] | split_ids[1] | split_ids[2] == {'eq_train', 'eq_val', 'eq_test'}
     finally:
         shutil.rmtree(root)
 
 
-def test_build_datasets_rejects_missing_split_directory() -> None:
+def test_build_datasets_rejects_missing_data_directory() -> None:
     root = _make_test_root()
     try:
-        csv_path = _write_split_fixture(root)
-        shutil.rmtree(root / 'test')
+        csv_path, data_dir = _write_split_fixture(root)
+        shutil.rmtree(data_dir)
         config = TokenizerConfig(max_variables=4, num_samples_per_equation=5)
         vocab = _build_test_vocab(config=config)
 
         try:
             build_datasets(
                 csv_path=str(csv_path),
-                train_data_root=str(root / 'train'),
-                val_data_root=str(root / 'val'),
-                test_data_root=str(root / 'test'),
+                data_dir=str(data_dir),
                 config=config,
                 vocab=vocab,
             )
         except FileNotFoundError as exc:
-            assert 'test split directory does not exist' in str(exc)
+            assert "data_dir does not exist" in str(exc)
         else:
-            raise AssertionError('Expected FileNotFoundError for missing test split directory.')
+            raise AssertionError("Expected FileNotFoundError for missing data directory.")
     finally:
-        shutil.rmtree(root)
+        shutil.rmtree(root, ignore_errors=True)
 
 
-def test_build_datasets_rejects_equation_overlap_across_splits() -> None:
+def test_build_datasets_rejects_invalid_split_ratio() -> None:
     root = _make_test_root()
     try:
-        csv_path = _write_split_fixture(root)
-        shutil.copy(
-            root / 'train' / 'eq_train.txt',
-            root / 'val' / 'eq_train.txt',
-        )
+        csv_path, data_dir = _write_split_fixture(root)
         config = TokenizerConfig(max_variables=4, num_samples_per_equation=5)
         vocab = _build_test_vocab(config=config)
 
         try:
             build_datasets(
                 csv_path=str(csv_path),
-                train_data_root=str(root / 'train'),
-                val_data_root=str(root / 'val'),
-                test_data_root=str(root / 'test'),
+                data_dir=str(data_dir),
                 config=config,
                 vocab=vocab,
+                split_ratio=(0.7, 0.3, 0.2),
             )
         except ValueError as exc:
-            assert 'split overlap detected' in str(exc)
+            assert "split_ratio must sum to 1.0" in str(exc)
         else:
-            raise AssertionError('Expected ValueError for overlapping equation-level splits.')
+            raise AssertionError("Expected ValueError for invalid split_ratio.")
     finally:
         shutil.rmtree(root)
 
@@ -275,17 +269,16 @@ def test_build_datasets_rejects_equation_overlap_across_splits() -> None:
 def test_feynman_dataset_returns_jepa_contract() -> None:
     root = _make_test_root()
     try:
-        csv_path = _write_split_fixture(root)
+        csv_path, data_dir = _write_split_fixture(root)
         config = TokenizerConfig(max_variables=4, num_samples_per_equation=5, int_range=8)
         vocab = _build_test_vocab(config=config)
         train_dataset, _, _ = build_datasets(
             csv_path=str(csv_path),
-            train_data_root=str(root / 'train'),
-            val_data_root=str(root / 'val'),
-            test_data_root=str(root / 'test'),
+            data_dir=str(data_dir),
             config=config,
             vocab=vocab,
             task_mode='jepa',
+            split_ratio=(0.34, 0.33, 0.33),
         )
 
         example = train_dataset[0]
@@ -294,7 +287,6 @@ def test_feynman_dataset_returns_jepa_contract() -> None:
 
         assert example['task_mode'] == 'jepa'
         assert example['pred_position'] == pred_index
-        assert example['equation_id'] == 'eq_train'
         assert tokens[0] == '<BOS>'
         assert tokens[-1] == '<EOS>'
         assert '<SAMPLE>' in tokens[:pred_index]
@@ -305,17 +297,16 @@ def test_feynman_dataset_returns_jepa_contract() -> None:
 def test_feynman_dataset_returns_symreg_contract() -> None:
     root = _make_test_root()
     try:
-        csv_path = _write_split_fixture(root)
+        csv_path, data_dir = _write_split_fixture(root)
         config = TokenizerConfig(max_variables=4, num_samples_per_equation=5, int_range=8)
         vocab = _build_test_vocab(config=config)
         train_dataset, _, _ = build_datasets(
             csv_path=str(csv_path),
-            train_data_root=str(root / 'train'),
-            val_data_root=str(root / 'val'),
-            test_data_root=str(root / 'test'),
+            data_dir=str(data_dir),
             config=config,
             vocab=vocab,
             task_mode='symreg',
+            split_ratio=(0.34, 0.33, 0.33),
         )
 
         example = train_dataset[0]
@@ -324,7 +315,6 @@ def test_feynman_dataset_returns_symreg_contract() -> None:
 
         assert example['task_mode'] == 'symreg'
         assert example['separator_position'] == sep_index
-        assert example['equation_id'] == 'eq_train'
         assert tokens[0] == '<BOS>'
         assert tokens[-1] == '<EOS>'
         assert '<SAMPLE>' in tokens[:sep_index]
@@ -335,17 +325,16 @@ def test_feynman_dataset_returns_symreg_contract() -> None:
 def test_feynman_dataset_caches_file_index_for_repeated_sampling(monkeypatch) -> None:
     root = _make_test_root()
     try:
-        csv_path = _write_split_fixture(root)
+        csv_path, data_dir = _write_split_fixture(root)
         config = TokenizerConfig(max_variables=4, num_samples_per_equation=5, int_range=8)
         vocab = _build_test_vocab(config=config)
         train_dataset, _, _ = build_datasets(
             csv_path=str(csv_path),
-            train_data_root=str(root / 'train'),
-            val_data_root=str(root / 'val'),
-            test_data_root=str(root / 'test'),
+            data_dir=str(data_dir),
             config=config,
             vocab=vocab,
             task_mode='jepa',
+            split_ratio=(0.34, 0.33, 0.33),
         )
 
         sample_reader = train_dataset.packer.sample_reader
@@ -361,6 +350,7 @@ def test_feynman_dataset_caches_file_index_for_repeated_sampling(monkeypatch) ->
         train_dataset[0]
         train_dataset[0]
 
-        assert calls == [('eq_train.txt', 2)]
+        assert len(calls) == 1
+        assert calls[0][1] == 2
     finally:
         shutil.rmtree(root)
