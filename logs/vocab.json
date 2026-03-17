@@ -1,9 +1,6 @@
 {
     "metadata": {
-        "csv_path": "data\\FeynmanEquations.csv",
-        "effective_int_range": 20,
-        "max_variables": 10,
-        "num_records": 100
+        "built_by": "scripts/train.py"
     },
     "size": 161,
     "token_to_id": {

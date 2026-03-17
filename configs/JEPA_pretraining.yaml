@@ -6,7 +6,7 @@ model:
   dropout: 0.1
 
 data:
-  csv_path: 'data/FeynmanEquations.csv'
+  metadata_path: 'data/FeynmanEquations.xlsx'
   data_root: 'data/Feynman_with_units'
   tokenizer_config_path: 'logs/tokenizer_config.json'
   vocab_path: 'logs/vocab.json'
@@ -33,5 +33,9 @@ train:
       gamma: 0.95
   logging_dir: 'logs/jepa_pretraining'
   logging_steps: 10
+  progress_bar: true
+  save_best: true
+  save_ckpt: true
+  save_fig: true
   num_workers: 0
   pin_memory: true

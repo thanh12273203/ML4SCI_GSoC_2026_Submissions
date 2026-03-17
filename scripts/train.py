@@ -31,7 +31,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--seed', type=int, default=42, help="Random seed for reproducibility.")
     parser.add_argument('--config-path', type=str, default='./configs/JEPA_pretraining.yaml', help="Path to YAML config.")
     parser.add_argument('--checkpoint-path', type=str, default=None, help="Optional checkpoint to resume trainer state.")
-    parser.add_argument('--csv-path', type=str, default=None, help="Optional override for the equation metadata CSV path.")
+    parser.add_argument('--metadata-path', type=str, default=None, help="Optional override for the equation metadata path.")
     parser.add_argument('--data-root', type=str, default=None, help="Optional override for the raw equation-file directory.")
     return parser.parse_args()
 
@@ -82,13 +82,13 @@ def _load_tokenizer_config(data_config: Dict[str, Any], seed: int) -> TokenizerC
 def _load_or_build_vocab(
     vocab_path: str,
     tokenizer_config: TokenizerConfig,
-    csv_path: str
+    metadata_path: str
 ) -> Vocab:
     resolved_vocab_path = Path(vocab_path)
     if resolved_vocab_path.exists():
         return Vocab.load(str(resolved_vocab_path))
 
-    records = load_equation_records(csv_path, max_variables=tokenizer_config.max_variables)
+    records = load_equation_records(metadata_path, max_variables=tokenizer_config.max_variables)
     tokenizer = ExpressionTokenizer(config=tokenizer_config, vocab=None)
     formula_report = audit_formulas(records=records, tokenizer=tokenizer, fail_on_error=True)
     int_range = compute_int_range_from_report(formula_report, tokenizer_config.int_range)
@@ -144,7 +144,7 @@ def main(
     seed: int,
     config_path: str,
     checkpoint_path: str = None,
-    csv_path: str = None,
+    metadata_path: str = None,
     data_root: str = None
 ) -> None:
     set_seed(seed)
@@ -157,8 +157,8 @@ def main(
         data_section = dict(config['data'])
         train_section = dict(config['train'])
 
-        if csv_path is not None:
-            data_section['csv_path'] = csv_path
+        if metadata_path is not None:
+            data_section['metadata_path'] = metadata_path
         if data_root is not None:
             data_section['data_root'] = data_root
         if checkpoint_path is not None:
@@ -169,7 +169,7 @@ def main(
         vocab = _load_or_build_vocab(
             vocab_path=str(data_section.get('vocab_path', 'logs/vocab.json')),
             tokenizer_config=tokenizer_config,
-            csv_path=str(data_section['csv_path'])
+            metadata_path=str(data_section['metadata_path'])
         )
         model_config = _build_model_config(
             model_config_dict=model_section,
@@ -180,7 +180,7 @@ def main(
         device = torch.device(f'cuda:{rank}' if torch.cuda.is_available() else 'cpu')
 
         train_dataset, val_dataset, test_dataset = build_datasets(
-            csv_path=str(data_section['csv_path']),
+            metadata_path=str(data_section['metadata_path']),
             data_dir=str(data_section['data_root']),
             config=tokenizer_config,
             vocab=vocab,
@@ -234,7 +234,7 @@ if __name__ == '__main__':
                 args.seed,
                 args.config_path,
                 args.checkpoint_path,
-                args.csv_path,
+                args.metadata_path,
                 args.data_root
             ),
             nprocs=world_size
@@ -246,6 +246,6 @@ if __name__ == '__main__':
             seed=args.seed,
             config_path=args.config_path,
             checkpoint_path=args.checkpoint_path,
-            csv_path=args.csv_path,
+            metadata_path=args.metadata_path,
             data_root=args.data_root
         )

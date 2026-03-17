@@ -1,4 +1,3 @@
-import csv
 import gzip
 import json
 import random
@@ -11,7 +10,7 @@ import numpy as np
 import sympy as sp
 
 from .tokenizer import ExpressionTokenizer, FloatTokenizer
-from .vocab import EquationRecord, Vocab, load_equation_records
+from .vocab import EquationRecord, Vocab, _iter_metadata_rows, load_equation_records
 from ...configs import TokenizerConfig
 
 
@@ -22,19 +21,16 @@ class _DelimitedFileIndex:
     expected_cols: int
 
 
-def summarize_csv_schema(csv_path: str, max_variables: int = 10) -> Dict[str, Any]:
-    path = Path(csv_path)
+def summarize_metadata_schema(metadata_path: str, max_variables: int = 10) -> Dict[str, Any]:
+    path = Path(metadata_path)
     if not path.exists():
-        raise FileNotFoundError(f"CSV not found: {csv_path}")
+        raise FileNotFoundError(f"Metadata file not found: {metadata_path}")
 
-    with path.open('r', encoding='utf-8-sig', newline='') as handle:
-        reader = csv.DictReader(handle)
-        rows = list(reader)
-        columns = reader.fieldnames or []
-
-    records = load_equation_records(csv_path, max_variables=max_variables)
+    rows = _iter_metadata_rows(str(path))
+    columns = list(rows[0].keys()) if rows else []
+    records = load_equation_records(metadata_path, max_variables=max_variables)
     summary = {
-        'csv_path': str(path),
+        'metadata_path': str(path),
         'num_rows': len(rows),
         'num_records': len(records),
         'columns': columns,

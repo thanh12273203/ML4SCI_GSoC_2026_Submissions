@@ -3,7 +3,7 @@ from .data_loader import (
     SampleTableReader,
     audit_formulas,
     save_reproducibility_artifacts,
-    summarize_csv_schema,
+    summarize_metadata_schema,
 )
 from .feynman_dataset import FeynmanDataset, build_datasets
 from .tokenizer import BinSpec, ExpressionTokenizer, FloatTokenizer

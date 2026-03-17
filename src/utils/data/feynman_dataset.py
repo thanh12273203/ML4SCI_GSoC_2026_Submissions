@@ -18,8 +18,8 @@ class FeynmanDataset(Dataset):
     ----------
     dataset_dir: str
         Directory containing the equation files for this dataset.
-    csv_path: str
-        Path to the equation metadata CSV used to resolve records.
+    metadata_path: str
+        Path to the equation metadata used to resolve records.
     config: TokenizerConfig
         Tokenizer and packing configuration.
     vocab: Vocab
@@ -36,7 +36,7 @@ class FeynmanDataset(Dataset):
     def __init__(
         self,
         dataset_dir: str,
-        csv_path: str,
+        metadata_path: str,
         config: TokenizerConfig,
         vocab: Vocab,
         task_mode: str = 'jepa',
@@ -52,7 +52,7 @@ class FeynmanDataset(Dataset):
         if not self.dataset_dir.is_dir():
             raise NotADirectoryError(f"Dataset path is not a directory: {self.dataset_dir}")
 
-        self.csv_path = str(csv_path)
+        self.metadata_path = str(metadata_path)
         self.config = config
         self.vocab = vocab
         self.task_mode = task_mode
@@ -69,7 +69,7 @@ class FeynmanDataset(Dataset):
         )
 
         if records is None:
-            all_records = load_equation_records(self.csv_path, max_variables=config.max_variables)
+            all_records = load_equation_records(self.metadata_path, max_variables=config.max_variables)
             matched_records = _match_records_to_data_dir(
                 records=all_records,
                 data_dir=self.dataset_dir,
@@ -107,7 +107,7 @@ class FeynmanDataset(Dataset):
 
 
 def build_datasets(
-    csv_path: str,
+    metadata_path: str,
     data_dir: str,
     config: TokenizerConfig,
     vocab: Vocab,
@@ -120,8 +120,8 @@ def build_datasets(
 
     Parameters
     ----------
-    csv_path: str
-        Path to the equation metadata CSV.
+    metadata_path: str
+        Path to the equation metadata.
     data_dir: str
         Directory containing the raw equation files.
     config: TokenizerConfig
@@ -149,7 +149,7 @@ def build_datasets(
     _validate_split_ratio(split_ratio=split_ratio)
 
     sample_reader = SampleTableReader(data_root=str(data_root))
-    all_records = load_equation_records(csv_path, max_variables=config.max_variables)
+    all_records = load_equation_records(metadata_path, max_variables=config.max_variables)
     matched_records = _match_records_to_data_dir(
         records=all_records,
         data_dir=data_root,
@@ -163,7 +163,7 @@ def build_datasets(
 
     train_dataset = FeynmanDataset(
         dataset_dir=str(data_root),
-        csv_path=csv_path,
+        metadata_path=metadata_path,
         config=config,
         vocab=vocab,
         task_mode=task_mode,
@@ -172,7 +172,7 @@ def build_datasets(
     )
     val_dataset = FeynmanDataset(
         dataset_dir=str(data_root),
-        csv_path=csv_path,
+        metadata_path=metadata_path,
         config=config,
         vocab=vocab,
         task_mode=task_mode,
@@ -181,7 +181,7 @@ def build_datasets(
     )
     test_dataset = FeynmanDataset(
         dataset_dir=str(data_root),
-        csv_path=csv_path,
+        metadata_path=metadata_path,
         config=config,
         vocab=vocab,
         task_mode=task_mode,
@@ -223,7 +223,7 @@ def _match_records_to_data_dir(
     unknown_files = sorted(str(path) for path in data_files - matched_paths)
     if unknown_files:
         raise ValueError(
-            f"Data directory {data_dir} contains files that do not map to CSV records: {unknown_files}"
+            f"Data directory {data_dir} contains files that do not map to metadata records: {unknown_files}"
         )
 
     return matched_records

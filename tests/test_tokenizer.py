@@ -13,7 +13,7 @@ from src.utils.data import (
 )
 
 
-CSV_PATH = Path('data/FeynmanEquations.csv')
+CSV_PATH = Path('data/FeynmanEquations.xlsx')
 
 
 def test_expression_tokenization_all_formulas_no_throw():

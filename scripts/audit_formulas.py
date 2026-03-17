@@ -8,7 +8,7 @@ from src.utils.data import ExpressionTokenizer, audit_formulas, load_equation_re
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Audit AI Feynman formulas for tokenizer compatibility.")
-    parser.add_argument('--csv', required=True, help="Path to FeynmanEquations.csv")
+    parser.add_argument('--metadata-path', required=True, help="Path to the metadata workbook or CSV.")
     parser.add_argument('--output', default='logs/formula_audit_report.json', help="Output JSON report path")
     parser.add_argument('--max-variables', type=int, default=10, help="Maximum variable count")
     
@@ -18,7 +18,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     config = TokenizerConfig(max_variables=args.max_variables)
-    records = load_equation_records(args.csv, max_variables=config.max_variables)
+    records = load_equation_records(args.metadata_path, max_variables=config.max_variables)
     tokenizer = ExpressionTokenizer(config=config, vocab=None)
     report = audit_formulas(records=records, tokenizer=tokenizer, fail_on_error=True)
 

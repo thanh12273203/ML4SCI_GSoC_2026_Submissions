@@ -19,7 +19,7 @@ from src.utils.data import (
 )
 
 
-CSV_PATH = Path('data/FeynmanEquations.csv')
+METADATA_PATH = Path('data/FeynmanEquations.xlsx')
 DATA_ROOT = Path('data/Feynman_with_units')
 
 
@@ -64,8 +64,8 @@ def _write_split_fixture(root: Path) -> Tuple[Path, Path]:
         },
     ]
 
-    csv_path = root / 'equations.csv'
-    with csv_path.open('w', encoding='utf-8', newline='') as handle:
+    metadata_path = root / 'equations.csv'
+    with metadata_path.open('w', encoding='utf-8', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
@@ -78,7 +78,7 @@ def _write_split_fixture(root: Path) -> Tuple[Path, Path]:
                 y_value = x_value + 1.0
                 handle.write(f'{x_value:.3f} {y_value:.3f}\n')
 
-    return csv_path, data_dir
+    return metadata_path, data_dir
 
 
 def _build_test_vocab(config: TokenizerConfig) -> Vocab:
@@ -99,7 +99,7 @@ def test_dataset_packer_subset_builds_valid_sequences() -> None:
         output_format='jsonl_gz',
         shard_size=2,
     )
-    records = load_equation_records(str(CSV_PATH), max_variables=config.max_variables)[:3]
+    records = load_equation_records(str(METADATA_PATH), max_variables=config.max_variables)[:3]
     vocab = _build_test_vocab(config=config)
     expression_tokenizer = ExpressionTokenizer(config=config, vocab=vocab)
     float_tokenizer = FloatTokenizer(config=config)
@@ -182,7 +182,7 @@ def test_dataset_packer_subset_builds_valid_sequences() -> None:
 def test_build_datasets_constructs_equation_level_splits() -> None:
     root = _make_test_root()
     try:
-        csv_path, data_dir = _write_split_fixture(root)
+        metadata_path, data_dir = _write_split_fixture(root)
         config = TokenizerConfig(
             max_variables=4,
             num_samples_per_equation=5,
@@ -192,7 +192,7 @@ def test_build_datasets_constructs_equation_level_splits() -> None:
         vocab = _build_test_vocab(config=config)
 
         train_dataset, val_dataset, test_dataset = build_datasets(
-            csv_path=str(csv_path),
+            metadata_path=str(metadata_path),
             data_dir=str(data_dir),
             config=config,
             vocab=vocab,
@@ -223,14 +223,14 @@ def test_build_datasets_constructs_equation_level_splits() -> None:
 def test_build_datasets_rejects_missing_data_directory() -> None:
     root = _make_test_root()
     try:
-        csv_path, data_dir = _write_split_fixture(root)
+        metadata_path, data_dir = _write_split_fixture(root)
         shutil.rmtree(data_dir)
         config = TokenizerConfig(max_variables=4, num_samples_per_equation=5)
         vocab = _build_test_vocab(config=config)
 
         try:
             build_datasets(
-                csv_path=str(csv_path),
+                metadata_path=str(metadata_path),
                 data_dir=str(data_dir),
                 config=config,
                 vocab=vocab,
@@ -246,13 +246,13 @@ def test_build_datasets_rejects_missing_data_directory() -> None:
 def test_build_datasets_rejects_invalid_split_ratio() -> None:
     root = _make_test_root()
     try:
-        csv_path, data_dir = _write_split_fixture(root)
+        metadata_path, data_dir = _write_split_fixture(root)
         config = TokenizerConfig(max_variables=4, num_samples_per_equation=5)
         vocab = _build_test_vocab(config=config)
 
         try:
             build_datasets(
-                csv_path=str(csv_path),
+                metadata_path=str(metadata_path),
                 data_dir=str(data_dir),
                 config=config,
                 vocab=vocab,
@@ -269,11 +269,11 @@ def test_build_datasets_rejects_invalid_split_ratio() -> None:
 def test_feynman_dataset_returns_jepa_contract() -> None:
     root = _make_test_root()
     try:
-        csv_path, data_dir = _write_split_fixture(root)
+        metadata_path, data_dir = _write_split_fixture(root)
         config = TokenizerConfig(max_variables=4, num_samples_per_equation=5, int_range=8)
         vocab = _build_test_vocab(config=config)
         train_dataset, _, _ = build_datasets(
-            csv_path=str(csv_path),
+            metadata_path=str(metadata_path),
             data_dir=str(data_dir),
             config=config,
             vocab=vocab,
@@ -297,11 +297,11 @@ def test_feynman_dataset_returns_jepa_contract() -> None:
 def test_feynman_dataset_returns_symreg_contract() -> None:
     root = _make_test_root()
     try:
-        csv_path, data_dir = _write_split_fixture(root)
+        metadata_path, data_dir = _write_split_fixture(root)
         config = TokenizerConfig(max_variables=4, num_samples_per_equation=5, int_range=8)
         vocab = _build_test_vocab(config=config)
         train_dataset, _, _ = build_datasets(
-            csv_path=str(csv_path),
+            metadata_path=str(metadata_path),
             data_dir=str(data_dir),
             config=config,
             vocab=vocab,
@@ -325,11 +325,11 @@ def test_feynman_dataset_returns_symreg_contract() -> None:
 def test_feynman_dataset_caches_file_index_for_repeated_sampling(monkeypatch) -> None:
     root = _make_test_root()
     try:
-        csv_path, data_dir = _write_split_fixture(root)
+        metadata_path, data_dir = _write_split_fixture(root)
         config = TokenizerConfig(max_variables=4, num_samples_per_equation=5, int_range=8)
         vocab = _build_test_vocab(config=config)
         train_dataset, _, _ = build_datasets(
-            csv_path=str(csv_path),
+            metadata_path=str(metadata_path),
             data_dir=str(data_dir),
             config=config,
             vocab=vocab,

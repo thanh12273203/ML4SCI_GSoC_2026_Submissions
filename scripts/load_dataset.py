@@ -17,7 +17,7 @@ from src.utils.data import (
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Tokenize AI Feynman samples and pack dataset shards.")
-    parser.add_argument('--csv', required=True, help="Path to FeynmanEquations.csv")
+    parser.add_argument('--metadata-path', required=True, help="Path to the metadata workbook.")
     parser.add_argument('--data-root', required=True, help="Root directory for per-equation sample tables")
     parser.add_argument('--logs', default='logs', help="Directory containing vocab.json and output stats")
     parser.add_argument('--num-samples', type=int, default=None, help="Samples per equation")
@@ -51,7 +51,7 @@ def main() -> None:
     
     vocab = Vocab.load(str(vocab_path))
 
-    records = load_equation_records(args.csv, max_variables=config.max_variables)
+    records = load_equation_records(args.metadata_path, max_variables=config.max_variables)
     expression_tokenizer = ExpressionTokenizer(config=config, vocab=vocab)
     float_tokenizer = FloatTokenizer(config=config)
     sample_reader = SampleTableReader(data_root=args.data_root)

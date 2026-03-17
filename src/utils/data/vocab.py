@@ -1,8 +1,11 @@
 import csv
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from openpyxl import load_workbook
 
 from ...configs import TokenizerConfig
 
@@ -21,10 +24,19 @@ class EquationRecord:
 
 def _pick_first_key(row: Dict[str, str], candidates: Sequence[str]) -> Optional[str]:
     for key in candidates:
-        if key in row and str(row[key]).strip() != '':
-            return row[key]
+        if key in row:
+            normalized_value = _normalize_optional_text(row[key])
+            if normalized_value != '':
+                return normalized_value
         
     return None
+
+
+def _normalize_optional_text(value: Optional[Any]) -> str:
+    if value is None:
+        return ''
+
+    return str(value).strip()
 
 
 def _parse_optional_float(value: Optional[str]) -> Optional[float]:
@@ -38,78 +50,157 @@ def _parse_optional_float(value: Optional[str]) -> Optional[float]:
     return float(text)
 
 
+def _normalize_formula_text(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+
+    formula_text = str(value).strip()
+    if formula_text == '':
+        return None
+
+    if formula_text.startswith('='):
+        formula_text = formula_text[1:].strip()
+
+    formula_text = formula_text.replace('^', '**')
+    function_aliases = {
+        'SQRT': 'sqrt',
+        'EXP': 'exp',
+        'LOG': 'log',
+        'SIN': 'sin',
+        'COS': 'cos',
+        'TAN': 'tan',
+        'ASIN': 'asin',
+        'ACOS': 'acos',
+        'ATAN': 'atan',
+        'TANH': 'tanh',
+        'ABS': 'Abs'
+    }
+    for source_name, target_name in function_aliases.items():
+        formula_text = re.sub(rf'\b{source_name}\s*\(', f'{target_name}(', formula_text)
+
+    return formula_text
+
+
+def _iter_metadata_rows(metadata_path: str) -> List[Dict[str, Any]]:
+    resolved_path = Path(metadata_path)
+    suffix = resolved_path.suffix.lower()
+
+    if suffix == '.csv':
+        with resolved_path.open('r', encoding='utf-8-sig', newline='') as handle:
+            reader = csv.DictReader(handle)
+            return list(reader)
+
+    if suffix in {'.xlsx', '.xlsm'}:
+        workbook = load_workbook(str(resolved_path), data_only=False, read_only=True)
+        worksheet = workbook[workbook.sheetnames[0]]
+        header_row = next(worksheet.iter_rows(min_row=1, max_row=1, values_only=True))
+        headers = [
+            '' if value is None else str(value).strip()
+            for value in header_row
+        ]
+
+        rows = []
+        for row in worksheet.iter_rows(min_row=2, values_only=False):
+            payload = {}
+            row_has_content = False
+            for header, cell in zip(headers, row):
+                if header == '':
+                    continue
+
+                cell_value = cell.value
+                if hasattr(cell_value, 'text'):
+                    cell_value = cell_value.text
+                if header == 'Formula':
+                    cell_value = _normalize_formula_text(cell_value)
+
+                payload[header] = cell_value
+                if cell_value is not None and str(cell_value).strip() != '':
+                    row_has_content = True
+
+            if row_has_content:
+                rows.append(payload)
+
+        workbook.close()
+        return rows
+
+    raise ValueError(f"Unsupported metadata file type: {resolved_path}")
+
+
 def load_equation_records(csv_path: str, max_variables: int = 10) -> List[EquationRecord]:
     records = []
     csv_file = Path(csv_path)
 
-    with csv_file.open('r', encoding='utf-8-sig', newline='') as handle:
-        reader = csv.DictReader(handle)
-        for idx, row in enumerate(reader):
-            equation_id = _pick_first_key(
-                row,
-                candidates=('equation_id', 'EquationID', 'ID', 'id', 'Filename', 'Number'),
-            )
-            if equation_id is None:
-                equation_id = str(idx)
-            else:
-                equation_id = str(equation_id).strip()
+    rows = _iter_metadata_rows(str(csv_file))
+    for idx, row in enumerate(rows):
+        equation_id = _pick_first_key(
+            row,
+            candidates=('equation_id', 'EquationID', 'ID', 'id', 'Filename', 'Number'),
+        )
+        if equation_id is None:
+            equation_id = str(idx)
+        else:
+            equation_id = str(equation_id).strip()
 
-            formula_str = _pick_first_key(row, candidates=('Formula', 'formula'))
-            if formula_str is None:
-                row_has_content = any(str(value).strip() for value in row.values() if value is not None)
-                if row_has_content:
-                    continue
-
+        formula_str = _pick_first_key(row, candidates=('Formula', 'formula'))
+        if formula_str is None:
+            row_has_content = any(_normalize_optional_text(value) != '' for value in row.values())
+            if row_has_content:
                 continue
 
-            inferred_k = 0
-            for i in range(1, max_variables + 1):
-                if str(row.get(f'v{i}_name', '')).strip():
-                    inferred_k = i
+            continue
 
-            num_var_text = _pick_first_key(row, candidates=('# variables', 'num_variables', 'K'))
-            if num_var_text is None:
-                declared_k = 0
+        formula_str = _normalize_formula_text(formula_str)
+        if formula_str is None:
+            continue
+
+        inferred_k = 0
+        for i in range(1, max_variables + 1):
+            if _normalize_optional_text(row.get(f'v{i}_name')) != '':
+                inferred_k = i
+
+        num_var_text = _pick_first_key(row, candidates=('# variables', 'num_variables', 'K'))
+        if num_var_text is None:
+            declared_k = 0
+        else:
+            declared_k = int(float(str(num_var_text).strip()))
+
+        num_variables = max(declared_k, inferred_k)
+
+        variable_names = []
+        variable_domains = []
+        for i in range(1, num_variables + 1):
+            name_value = _normalize_optional_text(row.get(f'v{i}_name'))
+            var_name = name_value if name_value else f'x{i}'
+            variable_names.append(var_name)
+
+            low = _parse_optional_float(row.get(f'v{i}_low'))
+            high = _parse_optional_float(row.get(f'v{i}_high'))
+            if low is None or high is None:
+                variable_domains.append(None)
             else:
-                declared_k = int(float(str(num_var_text).strip()))
+                variable_domains.append((low, high))
 
-            num_variables = max(declared_k, inferred_k)
+        data_path = _pick_first_key(
+            row,
+            candidates=('data_path', 'DataPath', 'path', 'file_path'),
+        )
+        data_file_id = _pick_first_key(
+            row,
+            candidates=('data_file_id', 'data_file', 'Filename', 'file_id'),
+        )
 
-            variable_names = []
-            variable_domains = []
-            for i in range(1, num_variables + 1):
-                name_value = str(row.get(f'v{i}_name', '')).strip()
-                var_name = name_value if name_value else f'x{i}'
-                variable_names.append(var_name)
-
-                low = _parse_optional_float(row.get(f'v{i}_low'))
-                high = _parse_optional_float(row.get(f'v{i}_high'))
-                if low is None or high is None:
-                    variable_domains.append(None)
-                else:
-                    variable_domains.append((low, high))
-
-            data_path = _pick_first_key(
-                row,
-                candidates=('data_path', 'DataPath', 'path', 'file_path'),
+        records.append(
+            EquationRecord(
+                equation_id=equation_id,
+                formula_str=str(formula_str).strip(),
+                num_variables=num_variables,
+                variable_names=variable_names,
+                variable_domains=variable_domains,
+                data_path=str(data_path).strip() if data_path else None,
+                data_file_id=str(data_file_id).strip() if data_file_id else None,
+                row_index=idx,
             )
-            data_file_id = _pick_first_key(
-                row,
-                candidates=('data_file_id', 'data_file', 'Filename', 'file_id'),
-            )
-
-            records.append(
-                EquationRecord(
-                    equation_id=equation_id,
-                    formula_str=str(formula_str).strip(),
-                    num_variables=num_variables,
-                    variable_names=variable_names,
-                    variable_domains=variable_domains,
-                    data_path=str(data_path).strip() if data_path else None,
-                    data_file_id=str(data_file_id).strip() if data_file_id else None,
-                    row_index=idx,
-                )
-            )
+        )
 
     return records
 
