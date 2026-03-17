@@ -137,20 +137,18 @@ class SampleTableReader:
         self,
         record: EquationRecord,
         num_samples: int,
-        seed: int,
     ) -> Tuple[np.ndarray, np.ndarray]:
         table_path = self.resolve_data_file(record)
         if table_path.suffix.lower() == '.parquet':
-            return self._read_parquet(table_path, record.num_variables, num_samples, seed)
+            return self._read_parquet(table_path, record.num_variables, num_samples)
         
-        return self._read_delimited(table_path, record.num_variables, num_samples, seed)
+        return self._read_delimited(table_path, record.num_variables, num_samples)
 
     def _read_delimited(
         self,
         path: Path,
         num_variables: int,
         num_samples: int,
-        seed: int,
     ) -> Tuple[np.ndarray, np.ndarray]:
         expected_cols = num_variables + 1
         # Build a one-time line-offset index per file so repeated dataset items
@@ -158,13 +156,12 @@ class SampleTableReader:
         file_index = self._get_delimited_index(path=path, expected_cols=expected_cols)
         if file_index.offsets.size == 0:
             raise ValueError(f"No valid numeric rows found in sample table: {path}")
-
-        rng = random.Random(seed)
+        
         sample_count = min(num_samples, int(file_index.offsets.size))
         if sample_count == int(file_index.offsets.size):
             selected_offsets = [int(offset) for offset in file_index.offsets]
         else:
-            selected_indices = rng.sample(range(int(file_index.offsets.size)), sample_count)
+            selected_indices = random.sample(range(int(file_index.offsets.size)), sample_count)
             selected_offsets = sorted(int(file_index.offsets[index]) for index in selected_indices)
 
         rows = []
@@ -232,8 +229,7 @@ class SampleTableReader:
         self,
         path: Path,
         num_variables: int,
-        num_samples: int,
-        seed: int,
+        num_samples: int
     ) -> Tuple[np.ndarray, np.ndarray]:
         try:
             import pandas as pd
@@ -247,7 +243,8 @@ class SampleTableReader:
             )
 
         if len(frame) > num_samples:
-            frame = frame.sample(n=num_samples, random_state=seed)
+            sampled_indices = np.random.choice(len(frame), size=num_samples, replace=False)
+            frame = frame.iloc[np.sort(sampled_indices)]
 
         values = frame.iloc[:, : num_variables + 1].to_numpy(dtype=np.float64)
         x = values[:, :num_variables]
@@ -262,7 +259,7 @@ class DatasetPacker:
         vocab: Vocab,
         expression_tokenizer: ExpressionTokenizer,
         float_tokenizer: FloatTokenizer,
-        sample_reader: SampleTableReader,
+        sample_reader: SampleTableReader
     ) -> None:
         self.config = config
         self.vocab = vocab
@@ -283,7 +280,7 @@ class DatasetPacker:
         record: EquationRecord,
         x_scaled: np.ndarray,
         y_scaled: np.ndarray,
-        numeric_token_histogram: Dict[str, int],
+        numeric_token_histogram: Optional[Dict[str, int]] = None
     ) -> List[str]:
         tokens = ['<BOS>', f'<META_K_{record.num_variables}>']
 
@@ -296,8 +293,9 @@ class DatasetPacker:
                     field_name=f'X{var_idx + 1}',
                 )
                 tokens.extend(float_tokens)
-                for token in float_tokens:
-                    numeric_token_histogram[token] = numeric_token_histogram.get(token, 0) + 1
+                if numeric_token_histogram is not None:
+                    for token in float_tokens:
+                        numeric_token_histogram[token] = numeric_token_histogram.get(token, 0) + 1
 
             tokens.append('<Y>')
             y_tokens = self.float_tokenizer.encode_float(
@@ -305,8 +303,9 @@ class DatasetPacker:
                 field_name='Y',
             )
             tokens.extend(y_tokens)
-            for token in y_tokens:
-                numeric_token_histogram[token] = numeric_token_histogram.get(token, 0) + 1
+            if numeric_token_histogram is not None:
+                for token in y_tokens:
+                    numeric_token_histogram[token] = numeric_token_histogram.get(token, 0) + 1
 
             tokens.append('<SAMPLE_END>')
 
@@ -326,7 +325,7 @@ class DatasetPacker:
     def build_jepa_tokens(
         self,
         sample_tokens: Sequence[str],
-        formula_tokens: Sequence[str],
+        formula_tokens: Sequence[str]
     ) -> List[str]:
         if len(formula_tokens) < 2 or formula_tokens[0] != '<BOS>' or formula_tokens[-1] != '<EOS>':
             raise ValueError("formula_tokens must start with <BOS> and end with <EOS>.")
@@ -337,7 +336,7 @@ class DatasetPacker:
     def build_symreg_tokens(
         self,
         sample_tokens: Sequence[str],
-        formula_tokens: Sequence[str],
+        formula_tokens: Sequence[str]
     ) -> List[str]:
         if len(formula_tokens) < 2 or formula_tokens[0] != '<BOS>' or formula_tokens[-1] != '<EOS>':
             raise ValueError("formula_tokens must start with <BOS> and end with <EOS>.")
@@ -349,7 +348,7 @@ class DatasetPacker:
         self,
         packed_tokens: Sequence[str],
         boundary_token: str,
-        task_mode: str,
+        task_mode: str
     ) -> int:
         if len(packed_tokens) < 4:
             raise ValueError(f"{task_mode} packed sequence is unexpectedly short.")
@@ -374,7 +373,7 @@ class DatasetPacker:
         self,
         packed_tokens: Sequence[str],
         boundary_token: str,
-        task_mode: str,
+        task_mode: str
     ) -> Dict[str, Any]:
         boundary_position = self._validate_packed_tokens(
             packed_tokens=packed_tokens,
@@ -430,10 +429,9 @@ class DatasetPacker:
         self,
         record: EquationRecord,
         num_samples: int,
-        seed: int,
-        numeric_token_histogram: Dict[str, int],
+        numeric_token_histogram: Optional[Dict[str, int]] = None
     ) -> Dict[str, Any]:
-        x_raw, y_raw = self.sample_reader.get_samples(record, num_samples=num_samples, seed=seed)
+        x_raw, y_raw = self.sample_reader.get_samples(record, num_samples=num_samples)
         scaling = self.float_tokenizer.build_scaling(record, x=x_raw, y=y_raw)
         x_scaled = self.float_tokenizer.scale_x(x_raw, scaling)
         y_scaled = self.float_tokenizer.scale_y(y_raw, scaling)
@@ -493,14 +491,12 @@ class DatasetPacker:
         output_dir: str,
         num_samples: Optional[int] = None,
         shard_size: Optional[int] = None,
-        seed: Optional[int] = None,
-        max_equations: Optional[int] = None,
+        max_equations: Optional[int] = None
     ) -> Dict[str, Any]:
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
         num_samples = num_samples if num_samples is not None else self.config.num_samples_per_equation
         shard_size = shard_size if shard_size is not None else self.config.shard_size
-        seed = seed if seed is not None else self.config.random_seed
 
         selected_records = list(records)
         if max_equations is not None:
@@ -514,12 +510,10 @@ class DatasetPacker:
         numeric_token_histogram = {}
         scaling_summary = {}
 
-        for idx, record in enumerate(selected_records):
-            example_seed = seed + idx
+        for record in selected_records:
             example = self.build_example(
                 record=record,
                 num_samples=num_samples,
-                seed=example_seed,
                 numeric_token_histogram=numeric_token_histogram,
             )
             shard.append(example)

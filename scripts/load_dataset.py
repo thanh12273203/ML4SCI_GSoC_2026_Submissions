@@ -21,7 +21,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--data-root', required=True, help="Root directory for per-equation sample tables")
     parser.add_argument('--logs', default='logs', help="Directory containing vocab.json and output stats")
     parser.add_argument('--num-samples', type=int, default=None, help="Samples per equation")
-    parser.add_argument('--seed', type=int, default=None, help="Random seed override")
     parser.add_argument('--output-dir', default='data/shards', help="Shard output directory")
     parser.add_argument('--output-format', choices=('jsonl_gz', 'pt'), default=None, help="Shard format")
     parser.add_argument('--max-equations', type=int, default=None, help="Optional cap for quicker runs")
@@ -41,8 +40,6 @@ def main() -> None:
 
     if args.num_samples is not None:
         config.num_samples_per_equation = args.num_samples
-    if args.seed is not None:
-        config.random_seed = args.seed
     if args.output_format is not None:
         config.output_format = args.output_format
     if args.shard_size is not None:
@@ -71,7 +68,6 @@ def main() -> None:
         output_dir=args.output_dir,
         num_samples=config.num_samples_per_equation,
         shard_size=config.shard_size,
-        seed=config.random_seed,
         max_equations=args.max_equations,
     )
 

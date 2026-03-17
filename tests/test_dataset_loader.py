@@ -128,7 +128,6 @@ def test_dataset_packer_subset_builds_valid_sequences() -> None:
         output_dir=str(output_root / 'shards'),
         num_samples=4,
         shard_size=2,
-        seed=123,
     )
 
     shard_files = sorted((output_root / 'shards').glob('shard_*.jsonl.gz'))
@@ -204,16 +203,15 @@ def test_build_datasets_constructs_equation_level_splits() -> None:
             config=config,
             vocab=vocab,
             task_mode='jepa',
-            examples_per_equation=2,
         )
 
         assert all(
             isinstance(dataset, FeynmanDataset)
             for dataset in (train_dataset, val_dataset, test_dataset)
         )
-        assert len(train_dataset) == 2
-        assert len(val_dataset) == 2
-        assert len(test_dataset) == 2
+        assert len(train_dataset) == 1
+        assert len(val_dataset) == 1
+        assert len(test_dataset) == 1
         assert {record.equation_id for record in train_dataset.records} == {'eq_train'}
         assert {record.equation_id for record in val_dataset.records} == {'eq_val'}
         assert {record.equation_id for record in test_dataset.records} == {'eq_test'}
@@ -288,7 +286,6 @@ def test_feynman_dataset_returns_jepa_contract() -> None:
             config=config,
             vocab=vocab,
             task_mode='jepa',
-            examples_per_equation=2,
         )
 
         example = train_dataset[0]
@@ -298,7 +295,6 @@ def test_feynman_dataset_returns_jepa_contract() -> None:
         assert example['task_mode'] == 'jepa'
         assert example['pred_position'] == pred_index
         assert example['equation_id'] == 'eq_train'
-        assert example['example_index'] == 0
         assert tokens[0] == '<BOS>'
         assert tokens[-1] == '<EOS>'
         assert '<SAMPLE>' in tokens[:pred_index]
@@ -320,17 +316,15 @@ def test_feynman_dataset_returns_symreg_contract() -> None:
             config=config,
             vocab=vocab,
             task_mode='symreg',
-            examples_per_equation=2,
         )
 
-        example = train_dataset[1]
+        example = train_dataset[0]
         tokens = vocab.decode_ids(example['input_ids'])
         sep_index = tokens.index('<SEP>')
 
         assert example['task_mode'] == 'symreg'
         assert example['separator_position'] == sep_index
         assert example['equation_id'] == 'eq_train'
-        assert example['example_index'] == 1
         assert tokens[0] == '<BOS>'
         assert tokens[-1] == '<EOS>'
         assert '<SAMPLE>' in tokens[:sep_index]
@@ -352,7 +346,6 @@ def test_feynman_dataset_caches_file_index_for_repeated_sampling(monkeypatch) ->
             config=config,
             vocab=vocab,
             task_mode='jepa',
-            examples_per_equation=2,
         )
 
         sample_reader = train_dataset.packer.sample_reader
@@ -366,7 +359,7 @@ def test_feynman_dataset_caches_file_index_for_repeated_sampling(monkeypatch) ->
         monkeypatch.setattr(sample_reader, '_index_delimited_file', counted_indexer)
 
         train_dataset[0]
-        train_dataset[1]
+        train_dataset[0]
 
         assert calls == [('eq_train.txt', 2)]
     finally:

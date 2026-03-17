@@ -59,7 +59,7 @@ class LLMJEPALoss(nn.Module):
         if formula_loss_mask is not None:
             if formula_loss_mask.shape != labels.shape:
                 raise ValueError("formula_loss_mask must match labels shape.")
-            
+
             masked_labels = masked_labels.masked_fill(~formula_loss_mask.bool(), self.ignore_index)
 
         if not torch.any(masked_labels.ne(self.ignore_index)):
@@ -97,18 +97,18 @@ class LLMJEPALoss(nn.Module):
         predictor_embedding: Optional[Tensor] = None,
         target_embedding: Optional[Tensor] = None,
         task_mode: str = 'jepa'
-    ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
+    ) -> Union[Tensor, Tuple[Tensor, Tensor, Tensor]]:
         if task_mode not in {'jepa', 'symreg'}:
             raise ValueError("task_mode must be either 'jepa' or 'symreg'.")
 
-        autoregressive_loss = self._compute_autoregressive_loss(
+        ar_loss = self._compute_autoregressive_loss(
             logits=logits,
             labels=labels,
             formula_loss_mask=formula_loss_mask
         )
 
         if task_mode == 'symreg':
-            return autoregressive_loss
+            return ar_loss
 
         if predictor_embedding is None or target_embedding is None:
             raise ValueError("predictor_embedding and target_embedding are required in JEPA mode.")
@@ -117,4 +117,5 @@ class LLMJEPALoss(nn.Module):
             predictor_embedding=predictor_embedding,
             target_embedding=target_embedding
         )
-        return autoregressive_loss, jepa_loss
+        total_loss = ar_loss + self.lambda_jepa * jepa_loss
+        return total_loss, ar_loss, jepa_loss

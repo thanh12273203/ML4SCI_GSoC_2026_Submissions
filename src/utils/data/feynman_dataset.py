@@ -11,69 +11,78 @@ from ...configs import TokenizerConfig
 
 class FeynmanDataset(Dataset):
     """
-    Lazy dataset wrapper around `DatasetPacker` for causal Feynman examples.
+    Lazy dataset wrapper over the existing Feynman packing pipeline.
 
     Parameters
     ----------
-    records: Sequence[EquationRecord]
-        Equation records assigned to this split.
-    packer: DatasetPacker
-        Shared packer used as the single source of truth for tokenization and
-        packed-example construction.
+    dataset_dir: str
+        Directory containing the equation files assigned to this split.
+    csv_path: str
+        Path to the equation metadata CSV used to resolve records.
+    config: TokenizerConfig
+        Tokenizer and packing configuration.
+    vocab: Vocab
+        Shared vocabulary used by the expression and numeric tokenizers.
     task_mode: str
         One of `'jepa'` or `'symreg'`.
     num_samples: Optional[int]
         Number of numeric rows sampled per packed example. Defaults to the
-        packer configuration.
-    base_seed: int
-        Base random seed used to derive deterministic per-item sampling seeds.
-    examples_per_equation: int
-        Number of independently sampled packed examples exposed for each
-        equation file.
+        tokenizer configuration.
     """
     def __init__(
         self,
-        records: Sequence[EquationRecord],
-        packer: DatasetPacker,
+        dataset_dir: str,
+        csv_path: str,
+        config: TokenizerConfig,
+        vocab: Vocab,
         task_mode: str = 'jepa',
-        num_samples: Optional[int] = None,
-        base_seed: int = 0,
-        examples_per_equation: int = 1
-    ) -> None:
+        num_samples: Optional[int] = None
+    ):
         if task_mode not in {'jepa', 'symreg'}:
             raise ValueError("task_mode must be either 'jepa' or 'symreg'.")
-        if examples_per_equation < 1:
-            raise ValueError("examples_per_equation must be at least 1.")
-        if len(records) == 0:
-            raise ValueError("FeynmanDataset requires at least one equation record.")
 
-        self.records = list(records)
-        self.packer = packer
+        self.dataset_dir = Path(dataset_dir)
+        if not self.dataset_dir.exists():
+            raise FileNotFoundError(f"Dataset directory does not exist: {self.dataset_dir}")
+        if not self.dataset_dir.is_dir():
+            raise NotADirectoryError(f"Dataset path is not a directory: {self.dataset_dir}")
+
+        self.csv_path = str(csv_path)
+        self.config = config
+        self.vocab = vocab
         self.task_mode = task_mode
         self.num_samples = (
-            packer.config.num_samples_per_equation
-            if num_samples is None else int(num_samples)
+            config.num_samples_per_equation if num_samples is None else int(num_samples)
         )
-        self.base_seed = int(base_seed)
-        self.examples_per_equation = int(examples_per_equation)
+        self.sample_reader = SampleTableReader(data_root=str(self.dataset_dir))
+        self.packer = DatasetPacker(
+            config=config,
+            vocab=vocab,
+            expression_tokenizer=ExpressionTokenizer(config=config, vocab=vocab),
+            float_tokenizer=FloatTokenizer(config=config),
+            sample_reader=self.sample_reader
+        )
+
+        all_records = load_equation_records(self.csv_path, max_variables=config.max_variables)
+        self.records = _match_records_to_split(
+            records=all_records,
+            split_root=self.dataset_dir,
+            sample_reader=self.sample_reader
+        )
+        if len(self.records) == 0:
+            raise ValueError(f"Dataset directory does not match any equation files: {self.dataset_dir}")
 
     def __len__(self) -> int:
-        return len(self.records) * self.examples_per_equation
+        return len(self.records)
 
     def __getitem__(self, index: int) -> Dict[str, object]:
         if index < 0 or index >= len(self):
             raise IndexError("FeynmanDataset index is out of range.")
 
-        record_index = index // self.examples_per_equation
-        example_index = index % self.examples_per_equation
-        record = self.records[record_index]
-        seed = self.base_seed + index
-
+        record = self.records[index]
         packed_example = self.packer.build_example(
             record=record,
-            num_samples=self.num_samples,
-            seed=seed,
-            numeric_token_histogram={},
+            num_samples=self.num_samples
         )
         task_example = dict(packed_example[self.task_mode])
         task_example.update(
@@ -81,8 +90,7 @@ class FeynmanDataset(Dataset):
                 'equation_id': packed_example['equation_id'],
                 'num_variables': packed_example['num_variables'],
                 'variable_name_map': packed_example['variable_name_map'],
-                'scaling': packed_example['scaling'],
-                'example_index': example_index,
+                'scaling': packed_example['scaling']
             }
         )
         return task_example
@@ -96,9 +104,7 @@ def build_datasets(
     config: TokenizerConfig,
     vocab: Vocab,
     task_mode: str = 'jepa',
-    num_samples: Optional[int] = None,
-    examples_per_equation: int = 1,
-    base_seed: Optional[int] = None
+    num_samples: Optional[int] = None
 ) -> Tuple[FeynmanDataset, FeynmanDataset, FeynmanDataset]:
     """
     Build train, validation, and test datasets from split directories.
@@ -121,22 +127,12 @@ def build_datasets(
         One of `'jepa'` or `'symreg'`.
     num_samples: Optional[int]
         Number of sampled numeric rows per packed example.
-    examples_per_equation: int
-        Number of packed examples exposed per equation record.
-    base_seed: Optional[int]
-        Base random seed. Defaults to `config.random_seed`.
 
     Returns
     -------
     Tuple[FeynmanDataset, FeynmanDataset, FeynmanDataset]
         Train, validation, and test datasets in that order.
     """
-
-    if task_mode not in {'jepa', 'symreg'}:
-        raise ValueError("task_mode must be either 'jepa' or 'symreg'.")
-    if examples_per_equation < 1:
-        raise ValueError("examples_per_equation must be at least 1.")
-
     split_roots = {
         'train': Path(train_data_root),
         'val': Path(val_data_root),
@@ -148,56 +144,39 @@ def build_datasets(
         if not split_root.is_dir():
             raise NotADirectoryError(f"{split_name} split path is not a directory: {split_root}")
 
-    records = load_equation_records(csv_path, max_variables=config.max_variables)
-    if len(records) == 0:
-        raise ValueError("No equation records were loaded from the CSV.")
+    train_dataset = FeynmanDataset(
+        dataset_dir=train_data_root,
+        csv_path=csv_path,
+        config=config,
+        vocab=vocab,
+        task_mode=task_mode,
+        num_samples=num_samples,
+    )
+    val_dataset = FeynmanDataset(
+        dataset_dir=val_data_root,
+        csv_path=csv_path,
+        config=config,
+        vocab=vocab,
+        task_mode=task_mode,
+        num_samples=num_samples,
+    )
+    test_dataset = FeynmanDataset(
+        dataset_dir=test_data_root,
+        csv_path=csv_path,
+        config=config,
+        vocab=vocab,
+        task_mode=task_mode,
+        num_samples=num_samples,
+    )
 
-    expression_tokenizer = ExpressionTokenizer(config=config, vocab=vocab)
-    split_records = {}
-    split_readers = {}
-    matched_equation_ids = {}
-
-    for split_name, split_root in split_roots.items():
-        split_reader = SampleTableReader(data_root=str(split_root))
-        records_for_split = _match_records_to_split(
-            records=records,
-            split_root=split_root,
-            sample_reader=split_reader,
-        )
-        if len(records_for_split) == 0:
-            raise ValueError(f"{split_name} split directory does not match any equation files.")
-
-        split_records[split_name] = records_for_split
-        split_readers[split_name] = split_reader
-        matched_equation_ids[split_name] = {record.equation_id for record in records_for_split}
-
+    matched_equation_ids = {
+        'train': {record.equation_id for record in train_dataset.records},
+        'val': {record.equation_id for record in val_dataset.records},
+        'test': {record.equation_id for record in test_dataset.records},
+    }
     _validate_non_overlapping_splits(matched_equation_ids=matched_equation_ids)
 
-    effective_seed = config.random_seed if base_seed is None else int(base_seed)
-    effective_num_samples = (
-        config.num_samples_per_equation if num_samples is None else int(num_samples)
-    )
-    datasets = {}
-    split_seed_offsets = {'train': 0, 'val': 1_000_000, 'test': 2_000_000}
-
-    for split_name in ('train', 'val', 'test'):
-        packer = DatasetPacker(
-            config=config,
-            vocab=vocab,
-            expression_tokenizer=expression_tokenizer,
-            float_tokenizer=FloatTokenizer(config=config),
-            sample_reader=split_readers[split_name],
-        )
-        datasets[split_name] = FeynmanDataset(
-            records=split_records[split_name],
-            packer=packer,
-            task_mode=task_mode,
-            num_samples=effective_num_samples,
-            base_seed=effective_seed + split_seed_offsets[split_name],
-            examples_per_equation=examples_per_equation,
-        )
-
-    return datasets['train'], datasets['val'], datasets['test']
+    return train_dataset, val_dataset, test_dataset
 
 
 def _match_records_to_split(
