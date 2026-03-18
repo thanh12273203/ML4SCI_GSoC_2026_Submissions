@@ -23,5 +23,5 @@ __all__ = [
     'compute_int_range_from_report',
     'load_equation_records',
     'save_reproducibility_artifacts',
-    'summarize_csv_schema',
+    'summarize_metadata_schema',
 ]

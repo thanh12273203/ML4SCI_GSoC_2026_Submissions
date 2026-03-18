@@ -238,6 +238,48 @@ class Vocab:
     def decode_ids(self, ids: Sequence[int]) -> List[str]:
         return [self.id_to_token(idx) for idx in ids]
 
+    def decode_sequence(
+        self,
+        ids: Sequence[int],
+        stop_tokens: Optional[Sequence[str]] = None,
+        skip_tokens: Optional[Sequence[str]] = None,
+        include_stop_token: bool = True
+    ) -> List[str]:
+        tokens = []
+        stop_token_set = set(stop_tokens or [])
+        skip_token_set = set(skip_tokens or [])
+
+        for idx in ids:
+            token = self.id_to_token(int(idx))
+            if token in skip_token_set:
+                continue
+
+            if token in stop_token_set:
+                if include_stop_token:
+                    tokens.append(token)
+                break
+
+            tokens.append(token)
+
+        return tokens
+
+    def decode_sequence_text(
+        self,
+        ids: Sequence[int],
+        stop_tokens: Optional[Sequence[str]] = None,
+        skip_tokens: Optional[Sequence[str]] = None,
+        include_stop_token: bool = True,
+        separator: str = ' '
+    ) -> str:
+        return separator.join(
+            self.decode_sequence(
+                ids=ids,
+                stop_tokens=stop_tokens,
+                skip_tokens=skip_tokens,
+                include_stop_token=include_stop_token
+            )
+        )
+
     def contains(self, token: str) -> bool:
         return token in self._token_to_id
 

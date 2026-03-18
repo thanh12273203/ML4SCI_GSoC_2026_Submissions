@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+import pandas as pd
 import sympy as sp
 
 from .tokenizer import ExpressionTokenizer, FloatTokenizer
@@ -140,6 +141,35 @@ class SampleTableReader:
         
         return self._read_delimited(table_path, record.num_variables, num_samples)
 
+    def get_valid_row_references(self, record: EquationRecord) -> np.ndarray:
+        table_path = self.resolve_data_file(record)
+        if table_path.suffix.lower() == '.parquet':
+            frame = pd.read_parquet(table_path)
+            return np.arange(len(frame), dtype=np.int64)
+
+        expected_cols = record.num_variables + 1
+        file_index = self._get_delimited_index(path=table_path, expected_cols=expected_cols)
+        return np.asarray(file_index.offsets, dtype=np.int64)
+
+    def read_rows_by_reference(
+        self,
+        record: EquationRecord,
+        row_references: Sequence[int],
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        table_path = self.resolve_data_file(record)
+        if table_path.suffix.lower() == '.parquet':
+            return self._read_parquet_rows(
+                path=table_path,
+                num_variables=record.num_variables,
+                row_indices=row_references,
+            )
+
+        return self._read_delimited_offsets(
+            path=table_path,
+            num_variables=record.num_variables,
+            row_offsets=row_references,
+        )
+
     def _read_delimited(
         self,
         path: Path,
@@ -153,22 +183,38 @@ class SampleTableReader:
         if file_index.offsets.size == 0:
             raise ValueError(f"No valid numeric rows found in sample table: {path}")
         
-        sample_count = min(num_samples, int(file_index.offsets.size))
-        if sample_count == int(file_index.offsets.size):
+        rows_requested = min(num_samples, int(file_index.offsets.size))
+        if rows_requested == int(file_index.offsets.size):
             selected_offsets = [int(offset) for offset in file_index.offsets]
         else:
-            selected_indices = random.sample(range(int(file_index.offsets.size)), sample_count)
+            selected_indices = random.sample(range(int(file_index.offsets.size)), rows_requested)
             selected_offsets = sorted(int(file_index.offsets[index]) for index in selected_indices)
+
+        return self._read_delimited_offsets(
+            path=path,
+            num_variables=num_variables,
+            row_offsets=selected_offsets,
+        )
+
+    def _read_delimited_offsets(
+        self,
+        path: Path,
+        num_variables: int,
+        row_offsets: Sequence[int],
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        expected_cols = num_variables + 1
+        if len(row_offsets) == 0:
+            raise ValueError(f"No row offsets were provided for sample table: {path}")
 
         rows = []
         with path.open('r', encoding='utf-8') as handle:
-            for offset in selected_offsets:
-                handle.seek(offset)
+            for row_offset in row_offsets:
+                handle.seek(int(row_offset))
                 line = handle.readline()
                 values = self._parse_delimited_line(line=line, expected_cols=expected_cols)
                 if values is None:
                     raise ValueError(
-                        f"Indexed row could not be parsed when sampling {path} at offset {offset}."
+                        f"Indexed row could not be parsed when sampling {path} at offset {row_offset}."
                     )
                 rows.append(values)
 
@@ -243,6 +289,25 @@ class SampleTableReader:
             frame = frame.iloc[np.sort(sampled_indices)]
 
         values = frame.iloc[:, : num_variables + 1].to_numpy(dtype=np.float64)
+        x = values[:, :num_variables]
+        y = values[:, num_variables]
+        return x, y
+
+    def _read_parquet_rows(
+        self,
+        path: Path,
+        num_variables: int,
+        row_indices: Sequence[int]
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        frame = pd.read_parquet(path)
+        if frame.shape[1] < num_variables + 1:
+            raise ValueError(
+                f"Parquet table has {frame.shape[1]} columns, expected at least {num_variables + 1}: {path}"
+            )
+        if len(row_indices) == 0:
+            raise ValueError(f"No row indices were provided for parquet table: {path}")
+
+        values = frame.iloc[list(row_indices), : num_variables + 1].to_numpy(dtype=np.float64)
         x = values[:, :num_variables]
         y = values[:, num_variables]
         return x, y
@@ -428,6 +493,20 @@ class DatasetPacker:
         numeric_token_histogram: Optional[Dict[str, int]] = None
     ) -> Dict[str, Any]:
         x_raw, y_raw = self.sample_reader.get_samples(record, num_samples=num_samples)
+        return self.build_example_from_arrays(
+            record=record,
+            x_raw=x_raw,
+            y_raw=y_raw,
+            numeric_token_histogram=numeric_token_histogram,
+        )
+
+    def build_example_from_arrays(
+        self,
+        record: EquationRecord,
+        x_raw: np.ndarray,
+        y_raw: np.ndarray,
+        numeric_token_histogram: Optional[Dict[str, int]] = None
+    ) -> Dict[str, Any]:
         scaling = self.float_tokenizer.build_scaling(record, x=x_raw, y=y_raw)
         x_scaled = self.float_tokenizer.scale_x(x_raw, scaling)
         y_scaled = self.float_tokenizer.scale_y(y_raw, scaling)

@@ -15,6 +15,8 @@ class TrainConfig:
     start_epoch: int = 0
     logging_dir: str = 'logs'
     logging_steps: int = 25
+    eval_strategy: str = 'epoch'
+    eval_steps: int = 0
     progress_bar: bool = True
     save_best: bool = True
     save_ckpt: bool = True

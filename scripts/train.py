@@ -1,4 +1,5 @@
 import argparse
+from dataclasses import fields
 from pathlib import Path
 from typing import Any, Dict, Sequence
 
@@ -114,6 +115,16 @@ def _build_model_config(
     return TransformerConfig.from_dict(resolved_model_config)
 
 
+def _build_train_config(train_config_dict: Dict[str, Any]) -> TrainConfig:
+    valid_keys = {field.name for field in fields(TrainConfig)}
+    filtered_config = {
+        key: value
+        for key, value in train_config_dict.items()
+        if key in valid_keys
+    }
+    return TrainConfig.from_dict(filtered_config)
+
+
 def _plot_training_outputs(
     trainer: LLMTrainer,
     history: Dict[str, Sequence[float]],
@@ -176,7 +187,7 @@ def main(
             task_mode=task_mode,
             vocab=vocab
         )
-        train_config = TrainConfig.from_dict(train_section)
+        train_config = _build_train_config(train_section)
         device = torch.device(f'cuda:{rank}' if torch.cuda.is_available() else 'cpu')
 
         train_dataset, val_dataset, test_dataset = build_datasets(

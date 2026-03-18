@@ -9,7 +9,7 @@ def _save_or_show(path: Optional[str]) -> None:
     if path is not None:
         output_path = Path(path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        plt.savefig(output_path, dpi=200, bbox_inches='tight')
+        plt.savefig(output_path, dpi=300, bbox_inches='tight')
 
     plt.close()
 

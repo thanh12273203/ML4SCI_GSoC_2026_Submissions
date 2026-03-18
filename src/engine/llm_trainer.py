@@ -13,6 +13,7 @@ from torch.distributed import (
     get_world_size, is_available, is_initialized
 )
 from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 
@@ -30,6 +31,7 @@ from ..utils import (
     get_optim_wrapper_from_config,
     get_scheduler_from_config
 )
+from ..utils.data import FeynmanDataset
 
 
 class LLMTrainer(Trainer):
@@ -46,17 +48,19 @@ class LLMTrainer(Trainer):
         metric: Optional[Callable] = None,
         config: Optional[TrainConfig] = None,
         # Parameters below can override config if supplied explicitly
-        task_mode: str = 'jepa',
+        task_mode: Optional[str] = None,
         batch_size: Optional[int] = None,
-        criterion: Optional[Dict[str, Any]] = None,
-        optimizer: Optional[Dict[str, Any]] = None,
-        optimizer_wrapper: Optional[Dict[str, Any]] = None,
-        scheduler: Optional[Dict[str, Any]] = None,
-        callbacks: Optional[List[Dict[str, Any]]] = None,
+        criterion: Optional[Dict] = None,
+        optimizer: Optional[Dict] = None,
+        optimizer_wrapper: Optional[Dict] = None,
+        scheduler: Optional[Dict] = None,
+        callbacks: Optional[List[Dict]] = None,
         num_epochs: Optional[int] = None,
         start_epoch: Optional[int] = None,
         logging_dir: Optional[str] = None,
         logging_steps: Optional[int] = None,
+        eval_strategy: Optional[str] = None,
+        eval_steps: Optional[int] = None,
         progress_bar: Optional[bool] = None,
         save_best: Optional[bool] = None,
         save_ckpt: Optional[bool] = None,
@@ -73,48 +77,52 @@ class LLMTrainer(Trainer):
             Training dataset yielding packed example dictionaries.
         val_dataset: Dataset
             Validation dataset yielding packed example dictionaries.
-        test_dataset: Optional[Dataset]
+        test_dataset: Dataset, optional
             Test dataset yielding packed example dictionaries.
-        device: Optional[Union[torch.device, int]]
+        device: torch.device or int, optional
             Device used for training.
-        metric: Optional[Callable]
+        metric: Callable, optional
             Optional teacher-forced metric callable. If omitted, token accuracy over
             the supervised formula region is used.
-        config: Optional[TrainConfig]
+        config: TrainConfig, optional
             Training configuration object.
-        task_mode: str
+        task_mode: str, optional
             One of `'jepa'` or `'symreg'`.
-        batch_size: Optional[int]
+        batch_size: int, optional
             Batch size override.
-        criterion: Optional[Dict[str, Any]]
+        criterion: Dict, optional
             Loss configuration override.
-        optimizer: Optional[Dict[str, Any]]
+        optimizer: Dict, optional
             Optimizer configuration override.
-        optimizer_wrapper: Optional[Dict[str, Any]]
+        optimizer_wrapper: Dict, optional
             Optimizer wrapper configuration override.
-        scheduler: Optional[Dict[str, Any]]
+        scheduler: Dict, optional
             Scheduler configuration override.
-        callbacks: Optional[List[Dict[str, Any]]]
+        callbacks: List[Dict], optional
             Callback configuration override.
-        num_epochs: Optional[int]
+        num_epochs: int, optional
             Number of epochs override.
-        start_epoch: Optional[int]
+        start_epoch: int, optional
             Starting epoch override.
-        logging_dir: Optional[str]
+        logging_dir: str, optional
             Logging directory override.
-        logging_steps: Optional[int]
+        logging_steps: int, optional
             Training-step logging frequency override.
-        progress_bar: Optional[bool]
+        eval_strategy: str, optional
+            Validation cadence, either `'epoch'` or `'steps'`.
+        eval_steps: int, optional
+            Validation interval in optimizer steps when `eval_strategy='steps'`.
+        progress_bar: bool, optional
             Whether to show tqdm progress.
-        save_best: Optional[bool]
+        save_best: bool, optional
             Whether to save the best validation checkpoint.
-        save_ckpt: Optional[bool]
+        save_ckpt: bool, optional
             Whether to save per-epoch checkpoints.
-        save_fig: Optional[bool]
+        save_fig: bool, optional
             Whether to save evaluation plots.
-        num_workers: Optional[int]
+        num_workers: int, optional
             DataLoader worker count override.
-        pin_memory: Optional[bool]
+        pin_memory: bool, optional
             DataLoader pin-memory override.
         """
         if task_mode not in {'jepa', 'symreg'}:
@@ -151,6 +159,7 @@ class LLMTrainer(Trainer):
         self.last_eval_metrics = {}
 
         if config is not None:
+            self.task_mode = task_mode if task_mode is not None else config.task_mode
             self.batch_size = batch_size if batch_size is not None else config.batch_size
             criterion_config = criterion if criterion is not None else config.criterion
             optimizer_config = optimizer if optimizer is not None else config.optimizer
@@ -173,6 +182,8 @@ class LLMTrainer(Trainer):
             self.start_epoch = start_epoch if start_epoch is not None else config.start_epoch
             self.logging_dir = logging_dir if logging_dir is not None else config.logging_dir
             self.logging_steps = logging_steps if logging_steps is not None else config.logging_steps
+            self.eval_strategy = eval_strategy if eval_strategy is not None else config.eval_strategy
+            self.eval_steps = eval_steps if eval_steps is not None else config.eval_steps
             self.progress_bar = progress_bar if progress_bar is not None else config.progress_bar
             self.save_best = save_best if save_best is not None else config.save_best
             self.save_ckpt = save_ckpt if save_ckpt is not None else config.save_ckpt
@@ -180,6 +191,7 @@ class LLMTrainer(Trainer):
             self.num_workers = num_workers if num_workers is not None else config.num_workers
             self.pin_memory = pin_memory if pin_memory is not None else config.pin_memory
         else:
+            self.task_mode = task_mode if task_mode is not None else 'symreg'
             self.batch_size = batch_size if batch_size is not None else 8
             if criterion is None:
                 raise ValueError("criterion must be provided if config is not supplied.")
@@ -202,6 +214,8 @@ class LLMTrainer(Trainer):
             self.start_epoch = start_epoch if start_epoch is not None else 0
             self.logging_dir = logging_dir if logging_dir is not None else 'logs'
             self.logging_steps = logging_steps if logging_steps is not None else 25
+            self.eval_strategy = eval_strategy if eval_strategy is not None else 'epoch'
+            self.eval_steps = eval_steps if eval_steps is not None else 0
             self.progress_bar = progress_bar if progress_bar is not None else True
             self.save_best = save_best if save_best is not None else True
             self.save_ckpt = save_ckpt if save_ckpt is not None else True
@@ -209,14 +223,31 @@ class LLMTrainer(Trainer):
             self.num_workers = num_workers if num_workers is not None else 0
             self.pin_memory = pin_memory if pin_memory is not None else False
 
-        train_sampler = DistributedSampler(train_dataset, shuffle=True) if self._is_distributed else None
-        val_sampler = DistributedSampler(val_dataset, shuffle=False) if self._is_distributed else None
-        test_sampler = DistributedSampler(test_dataset, shuffle=False) if (test_dataset is not None and self._is_distributed) else None
+        self._validate_eval_config()
+
+        self.total_rows_per_step = int(self.batch_size)
+        self.num_train_files = len(train_dataset.records) if isinstance(train_dataset, FeynmanDataset) else 0
+        self.rows_per_file = None
+        self._configure_dataset_batching(train_dataset, is_train_split=True)
+        self._configure_dataset_batching(val_dataset, is_train_split=False)
+        if test_dataset is not None:
+            self._configure_dataset_batching(test_dataset, is_train_split=False)
+
+        self.examples_per_step = self._resolve_loader_batch_size(train_dataset)
+        val_examples_per_step = self._resolve_loader_batch_size(val_dataset)
+        test_examples_per_step = (
+            self._resolve_loader_batch_size(test_dataset)
+            if test_dataset is not None else None
+        )
+
+        train_sampler = self._build_sampler(train_dataset, shuffle=True)
+        val_sampler = self._build_sampler(val_dataset, shuffle=False)
+        test_sampler = self._build_sampler(test_dataset, shuffle=False) if test_dataset is not None else None
 
         self.train_loader = DataLoader(
             dataset=train_dataset,
-            batch_size=self.batch_size,
-            shuffle=(not self._is_distributed),
+            batch_size=self.examples_per_step,
+            shuffle=(train_sampler is None and not isinstance(train_dataset, FeynmanDataset)),
             sampler=train_sampler,
             num_workers=self.num_workers,
             pin_memory=self.pin_memory,
@@ -224,7 +255,7 @@ class LLMTrainer(Trainer):
         )
         self.val_loader = DataLoader(
             dataset=val_dataset,
-            batch_size=self.batch_size,
+            batch_size=val_examples_per_step,
             shuffle=False,
             sampler=val_sampler,
             num_workers=self.num_workers,
@@ -234,7 +265,7 @@ class LLMTrainer(Trainer):
         self.test_loader = (
             DataLoader(
                 dataset=test_dataset,
-                batch_size=self.batch_size,
+                batch_size=test_examples_per_step,
                 shuffle=False,
                 sampler=test_sampler,
                 num_workers=self.num_workers,
@@ -249,15 +280,15 @@ class LLMTrainer(Trainer):
             'train_loss': [],
             'train_ar_loss': [],
             'train_jepa_loss': [],
-            'train_token_accuracy': [],
+            'train_token_acc': [],
             'train_metric': [],
             'val_loss': [],
             'val_ar_loss': [],
             'val_jepa_loss': [],
-            'val_token_accuracy': [],
+            'val_token_acc': [],
             'val_metric': [],
             'val_sequence_exact_match': [],
-            'val_generation_token_accuracy': [],
+            'val_generation_token_acc': [],
             'val_sequence_length_match': []
         }
         self.best_val_loss = float('inf')
@@ -305,9 +336,52 @@ class LLMTrainer(Trainer):
     def _get_next_run_index(self) -> str:
         return f'pid{os.getpid()}_{datetime.now().strftime("%Y%m%d-%H%M%S")}'
 
+    def _validate_eval_config(self) -> None:
+        if self.eval_strategy not in {'epoch', 'steps'}:
+            raise ValueError("eval_strategy must be either 'epoch' or 'steps'.")
+        if self.eval_strategy == 'steps' and int(self.eval_steps) <= 0:
+            raise ValueError("eval_steps must be greater than 0 when eval_strategy='steps'.")
+
     def _set_model_task_mode(self) -> None:
         if hasattr(self.model_module, 'task_mode'):
             self.model_module.task_mode = self.task_mode
+
+    def _configure_dataset_batching(
+        self,
+        dataset: Optional[Dataset],
+        is_train_split: bool
+    ) -> None:
+        if dataset is None:
+            return
+        if not isinstance(dataset, FeynmanDataset):
+            return
+
+        dataset.configure_balanced_batching(
+            total_rows_per_step=self.total_rows_per_step,
+            world_size=self.world_size,
+            rank=self.rank
+        )
+        if is_train_split:
+            self.num_train_files = int(dataset.num_train_files)
+            self.rows_per_file = int(dataset.rows_per_file)
+
+    def _resolve_loader_batch_size(self, dataset: Optional[Dataset]) -> int:
+        if dataset is None:
+            return 0
+        if isinstance(dataset, FeynmanDataset):
+            return int(dataset.local_examples_per_step)
+
+        return int(self.batch_size)
+
+    def _build_sampler(self, dataset: Optional[Dataset], shuffle: bool) -> Optional[DistributedSampler]:
+        if dataset is None:
+            return None
+        if not self._is_distributed:
+            return None
+        if isinstance(dataset, FeynmanDataset):
+            return None
+
+        return DistributedSampler(dataset, shuffle=shuffle)
 
     def _pad_sequences(
         self,
@@ -443,6 +517,7 @@ class LLMTrainer(Trainer):
             )
 
         return self.model(**model_kwargs)
+    
     def _compute_losses(
         self,
         outputs: Union[Tensor, Tuple[Tensor, Tensor, Tensor]],
@@ -573,6 +648,7 @@ class LLMTrainer(Trainer):
             object_array[index] = list(sequence)
 
         return object_array
+    
     def _compute_generation_metrics(
         self,
         generated_sequences: Sequence[Sequence[int]],
@@ -602,7 +678,7 @@ class LLMTrainer(Trainer):
         return {
             'sequence_exact_match': exact_matches / num_sequences,
             'sequence_length_match': length_matches / num_sequences,
-            'generation_token_accuracy': generation_token_accuracy
+            'generation_token_acc': generation_token_accuracy
         }
 
     def _evaluate_symreg_generation(
@@ -731,9 +807,10 @@ class LLMTrainer(Trainer):
             'loss': float(state_tensor[0].item()) / example_count,
             'ar_loss': float(state_tensor[1].item()) / example_count,
             'jepa_loss': float(state_tensor[2].item()) / example_count,
-            'token_accuracy': float(state_tensor[3].item()) / token_accuracy_count,
+            'token_acc': float(state_tensor[3].item()) / token_accuracy_count,
             'metric': float(state_tensor[5].item()) / metric_count
         }
+    
     def _run_epoch(
         self,
         loader: DataLoader,
@@ -785,13 +862,13 @@ class LLMTrainer(Trainer):
                     tqdm.write(
                         f"step: {step}/{total_steps} | "
                         f"train_loss: {reduced_state['loss']:.4f} | "
-                        f"train_token_accuracy: {reduced_state['token_accuracy']:.4f}"
+                        f"train_token_acc: {reduced_state['token_acc']:.4f}"
                     )
 
                 global_bar.set_postfix({
                     'epoch': f'{epoch + 1}/{self.num_epochs}',
                     'avg_loss': f"{reduced_state['loss']:.4f}",
-                    'avg_token_acc': f"{reduced_state['token_accuracy']:.4f}"
+                    'avg_token_acc': f"{reduced_state['token_acc']:.4f}"
                 })
                 global_bar.update(1)
 
@@ -799,24 +876,116 @@ class LLMTrainer(Trainer):
 
     def _update_history(
         self,
-        epoch: int,
+        epoch_progress: float,
         train_metrics: Dict[str, float],
         val_metrics: Dict[str, float]
     ) -> None:
-        self.history['epoch'].append(epoch + 1)
+        self.history['epoch'].append(epoch_progress)
         self.history['train_loss'].append(train_metrics['loss'])
         self.history['train_ar_loss'].append(train_metrics['ar_loss'])
         self.history['train_jepa_loss'].append(train_metrics['jepa_loss'])
-        self.history['train_token_accuracy'].append(train_metrics['token_accuracy'])
+        self.history['train_token_acc'].append(train_metrics['token_acc'])
         self.history['train_metric'].append(train_metrics['metric'])
         self.history['val_loss'].append(val_metrics['loss'])
         self.history['val_ar_loss'].append(val_metrics['ar_loss'])
         self.history['val_jepa_loss'].append(val_metrics['jepa_loss'])
-        self.history['val_token_accuracy'].append(val_metrics['token_accuracy'])
+        self.history['val_token_acc'].append(val_metrics['token_acc'])
         self.history['val_metric'].append(val_metrics['metric'])
         self.history['val_sequence_exact_match'].append(val_metrics.get('sequence_exact_match', 0.0))
-        self.history['val_generation_token_accuracy'].append(val_metrics.get('generation_token_accuracy', 0.0))
+        self.history['val_generation_token_acc'].append(val_metrics.get('generation_token_acc', 0.0))
         self.history['val_sequence_length_match'].append(val_metrics.get('sequence_length_match', 0.0))
+
+    def _run_validation_loop(self) -> Dict[str, float]:
+        val_metrics = self._run_epoch(
+            loader=self.val_loader,
+            training=False,
+            epoch=0
+        )
+        if self.task_mode == 'symreg':
+            _, target_sequences, generated_sequences = self._evaluate_symreg_generation(self.val_loader)
+            generation_metrics, _, _ = self._finalize_symreg_generation_metrics(
+                target_sequences=target_sequences,
+                generated_sequences=generated_sequences
+            )
+            val_metrics.update(generation_metrics)
+        else:
+            val_metrics.update({
+                'sequence_exact_match': 0.0,
+                'generation_token_acc': 0.0,
+                'sequence_length_match': 0.0
+            })
+
+        return val_metrics
+
+    def _finalize_validation_event(
+        self,
+        epoch_progress: float,
+        train_metrics: Dict[str, float],
+        val_metrics: Dict[str, float]
+    ) -> Dict[str, float]:
+        if self.rank == 0:
+            summary = (
+                f"epoch: {epoch_progress:.4f}/{self.num_epochs} | "
+                f"val_loss: {val_metrics['loss']:.4f} | "
+                f"val_token_acc: {val_metrics['token_acc']:.4f}"
+            )
+            if self.task_mode == 'symreg':
+                summary += f" | val_sequence_exact_match: {val_metrics['sequence_exact_match']:.4f}"
+            tqdm.write(summary)
+
+        current_lr = self.optimizer.param_groups[0]['lr']
+        if self.best_model_path and self.rank == 0 and val_metrics['loss'] < self.best_val_loss:
+            self.best_val_loss = val_metrics['loss']
+            torch.save(self.model_module.state_dict(), self.best_model_path)
+
+        self._step_scheduler(val_metrics)
+        current_lr = self.optimizer.param_groups[0]['lr']
+        self._update_history(
+            epoch_progress=epoch_progress,
+            train_metrics=train_metrics,
+            val_metrics=val_metrics
+        )
+
+        logs = {
+            'epoch': epoch_progress,
+            'train_loss': train_metrics['loss'],
+            'train_ar_loss': train_metrics['ar_loss'],
+            'train_jepa_loss': train_metrics['jepa_loss'],
+            'train_token_acc': train_metrics['token_acc'],
+            'train_metric': train_metrics['metric'],
+            'val_loss': val_metrics['loss'],
+            'val_ar_loss': val_metrics['ar_loss'],
+            'val_jepa_loss': val_metrics['jepa_loss'],
+            'val_token_acc': val_metrics['token_acc'],
+            'val_metric': val_metrics['metric'],
+            'val_sequence_exact_match': val_metrics['sequence_exact_match'],
+            'val_generation_token_acc': val_metrics['generation_token_acc'],
+            'val_sequence_length_match': val_metrics['sequence_length_match'],
+            'learning_rate': current_lr
+        }
+        self.log_csv(logs)
+        return logs
+
+    def _step_scheduler(self, val_metrics: Dict[str, float]) -> None:
+        if self.scheduler is None:
+            return
+        if isinstance(self.scheduler, ReduceLROnPlateau):
+            self.scheduler.step(val_metrics['loss'])
+            return
+
+        self.scheduler.step()
+
+    def _should_run_step_validation(
+        self,
+        step: int,
+        total_steps: int
+    ) -> bool:
+        if self.eval_strategy != 'steps':
+            return False
+        if step == total_steps:
+            return True
+
+        return step % int(self.eval_steps) == 0
 
     def log_csv(self, log_dict: Dict[str, float]) -> None:
         if self.rank != 0:
@@ -857,80 +1026,95 @@ class LLMTrainer(Trainer):
                 global_bar = _NoOpBar()
 
             for epoch in range(self.start_epoch, self.num_epochs):
-                if self._is_distributed and isinstance(self.train_loader.sampler, DistributedSampler):
+                if isinstance(self.train_loader.dataset, FeynmanDataset):
+                    self.train_loader.dataset.reset_epoch_sampling(epoch)
+                elif self._is_distributed and isinstance(self.train_loader.sampler, DistributedSampler):
                     self.train_loader.sampler.set_epoch(epoch)
 
                 for callback in self.callbacks:
                     callback.on_epoch_begin(epoch, trainer=self)
 
-                train_metrics = self._run_epoch(
-                    loader=self.train_loader,
-                    training=True,
-                    epoch=epoch,
-                    global_bar=global_bar,
-                    total_steps=total_steps
-                )
-                val_metrics = self._run_epoch(
-                    loader=self.val_loader,
-                    training=False,
-                    epoch=epoch
-                )
-                if self.task_mode == 'symreg':
-                    _, target_sequences, generated_sequences = self._evaluate_symreg_generation(self.val_loader)
-                    generation_metrics, _, _ = self._finalize_symreg_generation_metrics(
-                        target_sequences=target_sequences,
-                        generated_sequences=generated_sequences
+                self._set_model_task_mode()
+                self.model.train()
+                epoch_state = self._init_epoch_state()
+                last_eval_step = None
+                last_logs = None
+
+                for batch_idx, batch in enumerate(self.train_loader):
+                    batch = self._move_batch_to_device(batch)
+                    self.optimizer.zero_grad()
+
+                    with torch.enable_grad():
+                        outputs = self._forward_batch(batch)
+                        logits, total_loss, ar_loss, jepa_loss = self._compute_losses(
+                            outputs=outputs,
+                            batch=batch
+                        )
+                        total_loss.backward()
+                        self.optimizer.step()
+
+                    batch_size = int(batch['input_ids'].size(0))
+                    self._update_epoch_state(
+                        epoch_state=epoch_state,
+                        batch_size=batch_size,
+                        total_loss=total_loss,
+                        ar_loss=ar_loss,
+                        jepa_loss=jepa_loss,
+                        logits=logits.detach(),
+                        batch=batch
                     )
-                    val_metrics.update(generation_metrics)
+
+                    step = epoch * len(self.train_loader) + batch_idx + 1
+                    if self.rank == 0 and total_steps is not None:
+                        reduced_state = self._reduce_epoch_state(epoch_state)
+                        if step % self.logging_steps == 0 or step == total_steps:
+                            tqdm.write(
+                                f"step: {step}/{total_steps} | "
+                                f"train_loss: {reduced_state['loss']:.4f} | "
+                                f"train_token_acc: {reduced_state['token_acc']:.4f}"
+                            )
+
+                        global_bar.set_postfix({
+                            'epoch': f"{epoch + 1}/{self.num_epochs}",
+                            'avg_loss': f"{reduced_state['loss']:.4f}",
+                            'avg_token_acc': f"{reduced_state['token_acc']:.4f}"
+                        })
+
+                    global_bar.update(1)
+
+                    if self._should_run_step_validation(step=step, total_steps=total_steps):
+                        train_metrics = self._reduce_epoch_state(epoch_state)
+                        val_metrics = self._run_validation_loop()
+                        epoch_progress = epoch + ((batch_idx + 1) / max(len(self.train_loader), 1))
+                        last_logs = self._finalize_validation_event(
+                            epoch_progress=epoch_progress,
+                            train_metrics=train_metrics,
+                            val_metrics=val_metrics
+                        )
+                        last_eval_step = step
+
+                train_metrics = self._reduce_epoch_state(epoch_state)
+                if self.eval_strategy == 'epoch':
+                    val_metrics = self._run_validation_loop()
+                    last_logs = self._finalize_validation_event(
+                        epoch_progress=epoch + 1,
+                        train_metrics=train_metrics,
+                        val_metrics=val_metrics
+                    )
                 else:
-                    val_metrics.update({
-                        'sequence_exact_match': 0.0,
-                        'generation_token_accuracy': 0.0,
-                        'sequence_length_match': 0.0
-                    })
+                    epoch_final_step = (epoch + 1) * len(self.train_loader)
+                    if last_eval_step != epoch_final_step:
+                        val_metrics = self._run_validation_loop()
+                        last_logs = self._finalize_validation_event(
+                            epoch_progress=epoch + 1,
+                            train_metrics=train_metrics,
+                            val_metrics=val_metrics
+                        )
 
-                if self.rank == 0:
-                    summary = (
-                        f"epoch: {epoch + 1}/{self.num_epochs} | "
-                        f"val_loss: {val_metrics['loss']:.4f} | "
-                        f"val_token_accuracy: {val_metrics['token_accuracy']:.4f}"
-                    )
-                    if self.task_mode == 'symreg':
-                        summary += f" | val_sequence_exact_match: {val_metrics['sequence_exact_match']:.4f}"
-                    tqdm.write(summary)
-
-                if self.scheduler is not None:
-                    self.scheduler.step()
-
-                current_lr = self.optimizer.param_groups[0]['lr']
-                if self.best_model_path and self.rank == 0 and val_metrics['loss'] < self.best_val_loss:
-                    self.best_val_loss = val_metrics['loss']
-                    torch.save(self.model_module.state_dict(), self.best_model_path)
-
-                self._update_history(epoch=epoch, train_metrics=train_metrics, val_metrics=val_metrics)
                 self.save_checkpoint(epoch)
 
-                logs = {
-                    'epoch': epoch + 1,
-                    'train_loss': train_metrics['loss'],
-                    'train_ar_loss': train_metrics['ar_loss'],
-                    'train_jepa_loss': train_metrics['jepa_loss'],
-                    'train_token_accuracy': train_metrics['token_accuracy'],
-                    'train_metric': train_metrics['metric'],
-                    'val_loss': val_metrics['loss'],
-                    'val_ar_loss': val_metrics['ar_loss'],
-                    'val_jepa_loss': val_metrics['jepa_loss'],
-                    'val_token_accuracy': val_metrics['token_accuracy'],
-                    'val_metric': val_metrics['metric'],
-                    'val_sequence_exact_match': val_metrics['sequence_exact_match'],
-                    'val_generation_token_accuracy': val_metrics['generation_token_accuracy'],
-                    'val_sequence_length_match': val_metrics['sequence_length_match'],
-                    'learning_rate': current_lr
-                }
-                self.log_csv(logs)
-
                 for callback in self.callbacks:
-                    callback.on_epoch_end(epoch, trainer=self, logs=logs)
+                    callback.on_epoch_end(epoch, trainer=self, logs=last_logs or {})
 
                 if any(getattr(callback, 'should_stop', False) for callback in self.callbacks):
                     break
@@ -998,7 +1182,7 @@ class LLMTrainer(Trainer):
         else:
             reduced_metrics.update({
                 'sequence_exact_match': 0.0,
-                'generation_token_accuracy': 0.0,
+                'generation_token_acc': 0.0,
                 'sequence_length_match': 0.0
             })
 
@@ -1016,7 +1200,7 @@ class LLMTrainer(Trainer):
         if self.rank == 0:
             summary = (
                 f"test_loss: {reduced_metrics['loss']:.4f} | "
-                f"test_token_accuracy: {reduced_metrics['token_accuracy']:.4f}"
+                f"test_token_acc: {reduced_metrics['token_acc']:.4f}"
             )
             if self.task_mode == 'symreg':
                 summary += f" | test_sequence_exact_match: {reduced_metrics['sequence_exact_match']:.4f}"

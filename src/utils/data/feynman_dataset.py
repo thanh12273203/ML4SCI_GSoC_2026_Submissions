@@ -82,18 +82,48 @@ class FeynmanDataset(Dataset):
         if len(self.records) == 0:
             raise ValueError(f"Dataset directory does not match any equation files: {self.dataset_dir}")
 
+        self.num_train_files = len(self.records)
+        self.rows_per_file = None
+        self.local_examples_per_step = None
+        self.epoch_steps = None
+        self._balanced_batching_enabled = False
+        self._rank = 0
+        self._world_size = 1
+        self._local_record_indices = list(range(len(self.records)))
+        self._epoch_row_references = None
+
     def __len__(self) -> int:
+        if self._balanced_batching_enabled:
+            return int(self.epoch_steps) * int(self.local_examples_per_step)
+
         return len(self.records)
 
     def __getitem__(self, index: int) -> Dict[str, object]:
         if index < 0 or index >= len(self):
             raise IndexError("FeynmanDataset index is out of range.")
 
-        record = self.records[index]
-        packed_example = self.packer.build_example(
-            record=record,
-            num_samples=self.num_samples
-        )
+        if self._balanced_batching_enabled:
+            step_index = index // int(self.local_examples_per_step)
+            local_record_offset = index % int(self.local_examples_per_step)
+            record_index = self._local_record_indices[local_record_offset]
+            record = self.records[record_index]
+            row_references = self._epoch_row_references[record_index][step_index]
+            x_raw, y_raw = self.sample_reader.read_rows_by_reference(
+                record=record,
+                row_references=row_references,
+            )
+            packed_example = self.packer.build_example_from_arrays(
+                record=record,
+                x_raw=x_raw,
+                y_raw=y_raw,
+            )
+        else:
+            record = self.records[index]
+            packed_example = self.packer.build_example(
+                record=record,
+                num_samples=self.num_samples
+            )
+
         task_example = dict(packed_example[self.task_mode])
         task_example.update(
             {
@@ -104,6 +134,87 @@ class FeynmanDataset(Dataset):
             }
         )
         return task_example
+
+    def configure_balanced_batching(
+        self,
+        total_rows_per_step: int,
+        world_size: int = 1,
+        rank: int = 0
+    ) -> None:
+        if total_rows_per_step <= 0:
+            raise ValueError('total_rows_per_step must be positive.')
+        if world_size <= 0:
+            raise ValueError('world_size must be positive.')
+        if rank < 0 or rank >= world_size:
+            raise ValueError("rank must be within [0, world_size).")
+        if self.num_train_files == 0:
+            raise ValueError("Balanced batching requires at least one equation file.")
+        if total_rows_per_step % self.num_train_files != 0:
+            raise ValueError(
+                "total_rows_per_step must be divisible by the number of train files "
+                f"({self.num_train_files})."
+            )
+        if self.num_train_files % world_size != 0:
+            raise ValueError(
+                "The number of train files must be divisible by world_size for balanced batching."
+            )
+
+        self.rows_per_file = total_rows_per_step // self.num_train_files
+        if self.rows_per_file <= 0:
+            raise ValueError("Balanced batching requires at least one row per file.")
+
+        self._balanced_batching_enabled = True
+        self._world_size = world_size
+        self._rank = rank
+        self._local_record_indices = list(range(rank, self.num_train_files, world_size))
+        self.local_examples_per_step = len(self._local_record_indices)
+        self.reset_epoch_sampling(epoch=0)
+
+    def reset_epoch_sampling(self, epoch: int = 0) -> None:
+        if not self._balanced_batching_enabled:
+            return
+
+        rng = np.random.default_rng(self.config.random_seed + int(epoch))
+        row_references_by_record = []
+        epoch_steps = None
+        for record in self.records:
+            row_references = np.asarray(
+                self.sample_reader.get_valid_row_references(record),
+                dtype=np.int64,
+            )
+            if row_references.size < int(self.rows_per_file):
+                raise ValueError(
+                    f"Equation {record.equation_id} has only {row_references.size} valid rows, "
+                    f"but balanced batching requires {self.rows_per_file}."
+                )
+
+            shuffled_references = np.array(row_references, copy=True)
+            rng.shuffle(shuffled_references)
+            record_epoch_steps = int(shuffled_references.size // int(self.rows_per_file))
+            if record_epoch_steps == 0:
+                raise ValueError(
+                    f"Equation {record.equation_id} cannot provide one full chunk of {self.rows_per_file} rows."
+                )
+
+            if epoch_steps is None:
+                epoch_steps = record_epoch_steps
+            else:
+                epoch_steps = min(epoch_steps, record_epoch_steps)
+
+            row_references_by_record.append(shuffled_references)
+
+        if epoch_steps is None or epoch_steps <= 0:
+            raise ValueError("Balanced batching could not build any training steps.")
+
+        self.epoch_steps = int(epoch_steps)
+        rows_per_file = int(self.rows_per_file)
+        self._epoch_row_references = []
+        for shuffled_references in row_references_by_record:
+            usable_count = self.epoch_steps * rows_per_file
+            trimmed_references = shuffled_references[:usable_count]
+            self._epoch_row_references.append(
+                trimmed_references.reshape(self.epoch_steps, rows_per_file)
+            )
 
 
 def build_datasets(
@@ -131,7 +242,9 @@ def build_datasets(
     task_mode: str
         One of `'jepa'` or `'symreg'`.
     num_samples: int, optional
-        Number of sampled numeric rows per packed example.
+        Number of sampled numeric rows per packed example for validation and
+        test-time packing. Training-time balanced batching may override the
+        per-example row count through the trainer.
     split_ratio: Tuple[float, float, float]
         Train, validation, and test split ratios.
 
@@ -249,25 +362,29 @@ def _split_records(
     if num_records < 3:
         raise ValueError('At least 3 equations are required to build train/val/test splits.')
 
-    split_counts = [1, 1, 1]
-    remaining_records = num_records - 3
-    if remaining_records > 0:
-        scaled_counts = np.asarray(split_ratio, dtype=np.float64) * remaining_records
-        extra_counts = np.floor(scaled_counts).astype(np.int64)
-        split_counts = [count + int(extra) for count, extra in zip(split_counts, extra_counts)]
+    scaled_counts = np.asarray(split_ratio, dtype=np.float64) * num_records
+    split_counts = np.floor(scaled_counts).astype(np.int64)
+    fractional_parts = scaled_counts - split_counts
 
-        assigned_records = int(sum(split_counts))
-        remainder = num_records - assigned_records
-        fractional_parts = scaled_counts - extra_counts
-        for index in np.argsort(-fractional_parts)[:remainder]:
-            split_counts[int(index)] += 1
+    remainder = int(num_records - int(split_counts.sum()))
+    for index in np.argsort(-fractional_parts)[:remainder]:
+        split_counts[int(index)] += 1
+
+    zero_splits = [index for index, count in enumerate(split_counts) if int(count) == 0]
+    for split_index in zero_splits:
+        donor_index = int(np.argmax(split_counts))
+        if int(split_counts[donor_index]) <= 1:
+            raise ValueError('Unable to allocate at least one equation to every split.')
+
+        split_counts[donor_index] -= 1
+        split_counts[split_index] += 1
 
     rng = np.random.default_rng(seed)
     shuffled_indices = np.arange(num_records)
     rng.shuffle(shuffled_indices)
     shuffled_records = [records[index] for index in shuffled_indices]
 
-    train_count, val_count, test_count = split_counts
+    train_count, val_count, test_count = [int(count) for count in split_counts]
     train_records = shuffled_records[:train_count]
     val_records = shuffled_records[train_count:train_count + val_count]
     test_records = shuffled_records[train_count + val_count:train_count + val_count + test_count]

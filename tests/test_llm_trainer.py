@@ -1,3 +1,4 @@
+import csv
 import shutil
 import uuid
 from pathlib import Path
@@ -7,9 +8,10 @@ import torch
 from torch import nn
 from torch.utils.data import Dataset
 
-from src.configs import TransformerConfig
+from src.configs import TokenizerConfig, TransformerConfig
 from src.engine import LLMTrainer
 from src.models import LLMJEPATransformer
+from src.utils.data import FeynmanDataset, Vocab, load_equation_records
 
 
 class PackedExampleDataset(Dataset):
@@ -117,6 +119,39 @@ def _build_logging_dir() -> Path:
     return logging_dir
 
 
+def _write_feynman_fixture(root: Path, num_equations: int = 8, num_rows: int = 4) -> Path:
+    data_dir = root / 'data'
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    metadata_rows = []
+    for equation_index in range(num_equations):
+        file_id = f'eq_{equation_index}.txt'
+        metadata_rows.append(
+            {
+                'equation_id': f'eq_{equation_index}',
+                'Formula': 'x + 1',
+                '# variables': '1',
+                'v1_name': 'x',
+                'v1_low': '-2',
+                'v1_high': '2',
+                'data_file_id': file_id,
+            }
+        )
+        with (data_dir / file_id).open('w', encoding='utf-8') as handle:
+            for row_index in range(num_rows):
+                x_value = float(equation_index * 10 + row_index)
+                y_value = x_value + 1.0
+                handle.write(f'{x_value:.3f} {y_value:.3f}\n')
+
+    metadata_path = root / 'equations.csv'
+    with metadata_path.open('w', encoding='utf-8', newline='') as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(metadata_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(metadata_rows)
+
+    return metadata_path
+
+
 def test_llm_trainer_runs_symreg_training_and_evaluation() -> None:
     logging_dir = _build_logging_dir()
     try:
@@ -159,14 +194,14 @@ def test_llm_trainer_runs_symreg_training_and_evaluation() -> None:
         assert len(history['epoch']) == 1
         assert len(history['train_loss']) == 1
         assert len(history['val_loss']) == 1
-        assert len(history['train_token_accuracy']) == 1
+        assert len(history['train_token_acc']) == 1
         assert len(history['val_sequence_exact_match']) == 1
         assert history['train_jepa_loss'][0] == 0.0
         assert trained_model is trainer.model
 
         metrics, targets, predictions = trainer.evaluate()
         assert metrics['loss'] >= 0.0
-        assert 0.0 <= metrics['token_accuracy'] <= 1.0
+        assert 0.0 <= metrics['token_acc'] <= 1.0
         assert 0.0 <= metrics['sequence_exact_match'] <= 1.0
         assert targets.shape == predictions.shape
         assert targets.size > 0
@@ -222,7 +257,7 @@ def test_llm_trainer_runs_jepa_training_and_evaluation() -> None:
 
         metrics, targets, predictions = trainer.evaluate()
         assert metrics['loss'] >= 0.0
-        assert 0.0 <= metrics['token_accuracy'] <= 1.0
+        assert 0.0 <= metrics['token_acc'] <= 1.0
         assert metrics['sequence_exact_match'] == 0.0
         assert targets.shape == predictions.shape
         assert targets.size > 0
@@ -253,8 +288,145 @@ def test_llm_trainer_symreg_evaluate_uses_prompt_only_generation() -> None:
 
         metrics, targets, predictions = trainer.evaluate()
         assert metrics['sequence_exact_match'] == 1.0
-        assert metrics['generation_token_accuracy'] == 1.0
+        assert metrics['generation_token_acc'] == 1.0
         assert list(targets[0]) == [20, 21, 2]
         assert list(predictions[0]) == [20, 21, 2]
     finally:
         shutil.rmtree(logging_dir, ignore_errors=True)
+
+
+def test_llm_trainer_supports_step_based_validation() -> None:
+    logging_dir = _build_logging_dir()
+    try:
+        model = LLMJEPATransformer(
+            config=TransformerConfig(
+                vocab_size=64,
+                pad_token_id=0,
+                pred_token_id=9,
+                max_seq_len=32,
+                num_layers=1,
+                num_heads=2,
+                embed_dim=8,
+                dropout=0.0,
+                task_mode='symreg'
+            )
+        )
+        train_dataset = PackedExampleDataset([
+            _build_symreg_example(0),
+            _build_symreg_example(2)
+        ])
+        val_dataset = PackedExampleDataset([_build_symreg_example(4)])
+        test_dataset = PackedExampleDataset([_build_symreg_example(6)])
+        trainer = LLMTrainer(
+            model=model,
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            test_dataset=test_dataset,
+            task_mode='symreg',
+            batch_size=1,
+            criterion={'name': 'llm_jepa_loss', 'kwargs': {'lambda_jepa': 0.25}},
+            optimizer={'name': 'adam', 'kwargs': {'lr': 1e-3}},
+            scheduler={'name': 'exponential_lr', 'kwargs': {'gamma': 0.5}},
+            num_epochs=1,
+            eval_strategy='steps',
+            eval_steps=1,
+            logging_dir=str(logging_dir),
+            progress_bar=False,
+            save_best=False,
+            save_ckpt=False
+        )
+
+        history, _ = trainer.train()
+        assert len(history['epoch']) == 2
+        assert history['epoch'][0] == 0.5
+        assert history['epoch'][1] == 1.0
+        assert len(history['val_loss']) == 2
+        assert len(history['val_sequence_exact_match']) == 2
+        assert abs(trainer.optimizer.param_groups[0]['lr'] - 2.5e-4) < 1e-12
+    finally:
+        shutil.rmtree(logging_dir, ignore_errors=True)
+
+
+def test_llm_trainer_configures_feynman_datasets_for_balanced_batching() -> None:
+    logging_dir = _build_logging_dir()
+    root = Path(str(logging_dir) + '_data')
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        metadata_path = _write_feynman_fixture(root=root, num_equations=8, num_rows=4)
+        data_dir = root / 'data'
+        tokenizer_config = TokenizerConfig(
+            max_variables=4,
+            num_samples_per_equation=2,
+            int_range=8,
+            random_seed=5,
+        )
+        vocab = Vocab.from_config(config=tokenizer_config, int_range=tokenizer_config.int_range)
+        records = load_equation_records(str(metadata_path), max_variables=tokenizer_config.max_variables)
+        train_dataset = FeynmanDataset(
+            dataset_dir=str(data_dir),
+            metadata_path=str(metadata_path),
+            config=tokenizer_config,
+            vocab=vocab,
+            task_mode='symreg',
+            records=records[:4]
+        )
+        val_dataset = FeynmanDataset(
+            dataset_dir=str(data_dir),
+            metadata_path=str(metadata_path),
+            config=tokenizer_config,
+            vocab=vocab,
+            task_mode='symreg',
+            records=records[4:6]
+        )
+        test_dataset = FeynmanDataset(
+            dataset_dir=str(data_dir),
+            metadata_path=str(metadata_path),
+            config=tokenizer_config,
+            vocab=vocab,
+            task_mode='symreg',
+            records=records[6:8]
+        )
+
+        model = LLMJEPATransformer(
+            config=TransformerConfig(
+                vocab_size=vocab.size,
+                pad_token_id=vocab.token_to_id('<PAD>'),
+                pred_token_id=vocab.token_to_id('[PRED]'),
+                max_seq_len=32,
+                num_layers=1,
+                num_heads=2,
+                embed_dim=8,
+                dropout=0.0,
+                task_mode='symreg'
+            )
+        )
+
+        trainer = LLMTrainer(
+            model=model,
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            test_dataset=test_dataset,
+            task_mode='symreg',
+            batch_size=8,
+            criterion={'name': 'llm_jepa_loss', 'kwargs': {'lambda_jepa': 0.25}},
+            optimizer={'name': 'adam', 'kwargs': {'lr': 1e-3}},
+            num_epochs=1,
+            logging_dir=str(logging_dir),
+            progress_bar=False,
+            save_best=False,
+            save_ckpt=False
+        )
+
+        assert trainer.rows_per_file == 2
+        assert trainer.examples_per_step == 4
+        assert trainer.train_loader.batch_size == 4
+        assert trainer.val_loader.batch_size == 2
+        assert trainer.test_loader.batch_size == 2
+        assert train_dataset.rows_per_file == 2
+        assert val_dataset.rows_per_file == 4
+        assert test_dataset.rows_per_file == 4
+
+        trainer.train()
+    finally:
+        shutil.rmtree(logging_dir, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
