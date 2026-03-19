@@ -276,7 +276,9 @@ class LLMTrainer(Trainer):
         )
 
         self.history = {
+            'eval_strategy': self.eval_strategy,
             'epoch': [],
+            'step': [],
             'train_loss': [],
             'train_ar_loss': [],
             'train_jepa_loss': [],
@@ -877,10 +879,12 @@ class LLMTrainer(Trainer):
     def _update_history(
         self,
         epoch_progress: float,
+        global_step: int,
         train_metrics: Dict[str, float],
         val_metrics: Dict[str, float]
     ) -> None:
         self.history['epoch'].append(epoch_progress)
+        self.history['step'].append(global_step)
         self.history['train_loss'].append(train_metrics['loss'])
         self.history['train_ar_loss'].append(train_metrics['ar_loss'])
         self.history['train_jepa_loss'].append(train_metrics['jepa_loss'])
@@ -920,6 +924,7 @@ class LLMTrainer(Trainer):
     def _finalize_validation_event(
         self,
         epoch_progress: float,
+        global_step: int,
         train_metrics: Dict[str, float],
         val_metrics: Dict[str, float]
     ) -> Dict[str, float]:
@@ -942,12 +947,14 @@ class LLMTrainer(Trainer):
         current_lr = self.optimizer.param_groups[0]['lr']
         self._update_history(
             epoch_progress=epoch_progress,
+            global_step=global_step,
             train_metrics=train_metrics,
             val_metrics=val_metrics
         )
 
         logs = {
             'epoch': epoch_progress,
+            'step': global_step,
             'train_loss': train_metrics['loss'],
             'train_ar_loss': train_metrics['ar_loss'],
             'train_jepa_loss': train_metrics['jepa_loss'],
@@ -974,6 +981,16 @@ class LLMTrainer(Trainer):
             return
 
         self.scheduler.step()
+
+    def _run_validation_callbacks(
+        self,
+        epoch: int,
+        logs: Dict[str, float]
+    ) -> bool:
+        for callback in self.callbacks:
+            callback.on_epoch_end(epoch, trainer=self, logs=logs)
+
+        return any(getattr(callback, 'should_stop', False) for callback in self.callbacks)
 
     def _should_run_step_validation(
         self,
@@ -1039,6 +1056,7 @@ class LLMTrainer(Trainer):
                 epoch_state = self._init_epoch_state()
                 last_eval_step = None
                 last_logs = None
+                should_stop = False
 
                 for batch_idx, batch in enumerate(self.train_loader):
                     batch = self._move_batch_to_device(batch)
@@ -1088,35 +1106,44 @@ class LLMTrainer(Trainer):
                         epoch_progress = epoch + ((batch_idx + 1) / max(len(self.train_loader), 1))
                         last_logs = self._finalize_validation_event(
                             epoch_progress=epoch_progress,
+                            global_step=step,
                             train_metrics=train_metrics,
                             val_metrics=val_metrics
                         )
                         last_eval_step = step
+                        should_stop = self._run_validation_callbacks(epoch=epoch, logs=last_logs)
+                        if should_stop:
+                            break
+
+                if should_stop:
+                    self.save_checkpoint(epoch)
+                    break
 
                 train_metrics = self._reduce_epoch_state(epoch_state)
                 if self.eval_strategy == 'epoch':
                     val_metrics = self._run_validation_loop()
                     last_logs = self._finalize_validation_event(
                         epoch_progress=epoch + 1,
+                        global_step=(epoch + 1) * len(self.train_loader),
                         train_metrics=train_metrics,
                         val_metrics=val_metrics
                     )
+                    should_stop = self._run_validation_callbacks(epoch=epoch, logs=last_logs)
                 else:
                     epoch_final_step = (epoch + 1) * len(self.train_loader)
                     if last_eval_step != epoch_final_step:
                         val_metrics = self._run_validation_loop()
                         last_logs = self._finalize_validation_event(
                             epoch_progress=epoch + 1,
+                            global_step=epoch_final_step,
                             train_metrics=train_metrics,
                             val_metrics=val_metrics
                         )
+                        should_stop = self._run_validation_callbacks(epoch=epoch, logs=last_logs)
 
                 self.save_checkpoint(epoch)
 
-                for callback in self.callbacks:
-                    callback.on_epoch_end(epoch, trainer=self, logs=last_logs or {})
-
-                if any(getattr(callback, 'should_stop', False) for callback in self.callbacks):
+                if should_stop:
                     break
 
             for callback in self.callbacks:

@@ -1,0 +1,413 @@
+﻿Audit Summary
+
+The apparent mismatch is not isolated to src/loss/llm_jepa_loss.py. The current pipeline already pre-shifts the targets upstream in src/utils/data/data_loader.py, so _compute_autoregressive_loss() is only “wrong” if the intended contract is that the loss owns the causal shift.
+
+Under the current implemented contract:
+
+- logits[:, t, :] is supposed to predict the token at input_ids[:, t + 1]
+- that target is already stored in labels[:, t]
+- formula_loss_mask[:, t] already marks the prediction position whose next token is in the supervised formula region
+
+So:
+- no caller pre-shifts logits
+- the packer already pre-shifts labels
+- changing _compute_autoregressive_loss() to also shift would create a double-shift bug unless the data contract is changed at the same time
+
+1. Where _compute_autoregressive_loss() is currently “wrong” vs paper-style causal CE
+
+File:
+- src/loss/llm_jepa_loss.py
+
+Current behavior in _compute_autoregressive_loss():
+- applies formula_loss_mask directly to labels
+- computes:
+  - F.cross_entropy(logits.reshape(...), masked_labels.reshape(...))
+
+Why that differs from the canonical decoder-only formulation:
+- canonical LM loss usually assumes labels are the unshifted token ids
+- then the loss itself performs:
+  - shifted_logits = logits[:, :-1, :]
+  - shifted_labels = masked_labels[:, 1:]
+
+Why it still works today:
+- upstream code already builds labels[t] = input_ids[t + 1]
+- so the shift has already happened in the dataset contract
+
+Conclusion:
+- _compute_autoregressive_loss() is not wrong relative to the current repo contract
+- it is only wrong relative to a different desired contract where labels are unshifted and the loss owns the shift
+
+2. Explicit caller audit: where labels are already pre-shifted
+
+Data packer
+File:
+- src/utils/data/data_loader.py
+
+Function:
+- DatasetPacker._build_causal_contract(...)
+
+Current label construction:
+- initializes labels = [-100] * len(input_ids)
+- then for each position:
+  - labels[position] = input_ids[position + 1]
+  - when the next token belongs to the formula target region
+
+This is already causal next-token alignment.
+
+Current mask construction:
+- formula_loss_mask[position] = 1
+- when next_position is in the formula target region
+
+So the mask is currently aligned to:
+- prediction/source positions
+not:
+- target token positions
+
+Synthetic trainer tests
+File:
+- tests/test_llm_trainer.py
+
+Helpers:
+- _build_symreg_example(...)
+- _build_jepa_example(...)
+
+These also create labels in the same pre-shifted style.
+
+Loss tests
+File:
+- tests/test_loss_function.py
+
+These tests compute expected CE on the current unshifted logits vs already-shifted labels, so they also encode the current contract.
+
+Model
+File:
+- src/models/llm_jepa_transformer.py
+
+The model does not pre-shift anything. It returns per-position logits over the input sequence, which is standard.
+
+3. Recommended plan
+
+Recommendation before implementation
+First decide which contract should be authoritative:
+
+Option A: Keep current data contract, clarify docs
+- leave packer-generated shifted labels as-is
+- leave loss logic as-is
+- update comments/docs/tests to state clearly:
+  - labels are already aligned for next-token prediction
+
+This is the lowest-risk path.
+
+Option B: Move the causal shift into the loss
+If the goal is specifically to make the loss function follow the canonical paper-style structure internally, then the change must be coordinated across the pipeline.
+
+If you choose Option B, this is the plan.
+
+4. Concrete implementation plan if the loss should own the shift
+
+Step 1: Change the packed-label contract in DatasetPacker
+File:
+- src/utils/data/data_loader.py
+
+Function:
+- DatasetPacker._build_causal_contract(...)
+
+Required change:
+- stop writing next-token ids into labels[position]
+- instead store unshifted target-token ids at the actual token positions that should be predicted
+
+Likely new semantics:
+- labels[position] = input_ids[position] for target tokens
+- non-target positions remain -100
+
+For symreg / jepa, that target region should be:
+- formula tokens
+- plus terminal <EOS> if you want EOS prediction supervised
+
+Important:
+- formula_loss_mask must also change semantics
+- today it marks prediction positions
+- after this refactor it should mark target token positions
+
+That makes the new loss logic valid:
+- apply mask on unshifted labels
+- shift inside loss
+
+Step 2: Update _compute_autoregressive_loss()
+File:
+- src/loss/llm_jepa_loss.py
+
+Required change:
+- clone labels
+- apply formula_loss_mask to labels first
+- shift after masking:
+  - shifted_logits = logits[:, :-1, :]
+  - shifted_labels = masked_labels[:, 1:]
+- compute CE on shifted tensors
+- run the “at least one supervised token” check on shifted_labels, not on pre-shift labels
+
+Step 3: Update teacher-forced token accuracy
+File:
+- src/engine/llm_trainer.py
+
+Functions:
+- _compute_token_accuracy(...)
+- _compute_metric(...)
+
+Required change:
+- today token accuracy compares:
+  - predictions = logits.argmax(dim=-1)
+  - against labels at the same position
+- if labels become unshifted, this will become wrong
+
+New teacher-forced token accuracy must mirror the loss alignment:
+- apply formula mask to unshifted labels
+- shift logits and labels the same way as the loss
+- compare shifted_predictions to shifted_labels
+
+Step 4: Update teacher-forced evaluation outputs
+File:
+- src/engine/llm_trainer.py
+
+Function:
+- evaluate(...)
+
+Current behavior:
+- teacher-forced targets/predictions are extracted at same-position alignment using current labels and mask
+
+Required change:
+- when collecting teacher-forced eval arrays, use the shifted target/prediction alignment
+- otherwise test-time teacher-forced diagnostics will drift from the new loss definition
+
+Step 5: Check any custom metric contract
+File:
+- src/engine/llm_trainer.py
+
+Function:
+- _compute_metric(...)
+
+Risk:
+- custom metric callables currently receive (logits, labels, formula_loss_mask) under the current same-position comparison contract
+- if labels/mask semantics change, any custom metric must either:
+  - be updated to handle shifted evaluation, or
+  - be documented as receiving unshifted labels and needing to shift internally
+
+This does not block the loss fix, but it is a contract change.
+
+Step 6: Update synthetic tests and fixtures
+Files:
+- tests/test_loss_function.py
+- tests/test_llm_trainer.py
+
+Required change:
+- rewrite synthetic labels and formula_loss_mask to match the new unshifted semantics
+- rewrite expected CE computations to use shifted logits/labels
+
+5. Files and functions to inspect / adapt
+
+Loss
+- src/loss/llm_jepa_loss.py
+  - _compute_autoregressive_loss(...)
+  - forward(...)
+
+Data packing
+- src/utils/data/data_loader.py
+  - DatasetPacker._build_causal_contract(...)
+
+Trainer
+- src/engine/llm_trainer.py
+  - _compute_token_accuracy(...)
+  - _compute_metric(...)
+  - _compute_losses(...)
+  - evaluate(...)
+
+Model
+- src/models/llm_jepa_transformer.py
+  - confirm no shift logic exists
+  - likely no code changes needed
+
+Tests
+- tests/test_loss_function.py
+- tests/test_llm_trainer.py
+- tests/test_dataset_loader.py
+
+Spec/docs
+- AGENTS.md
+  - currently says labels are already aligned for next-token prediction
+  - that would become false under Option B
+
+6. Masking semantics: what stays correct and what changes
+
+Current semantics
+- formula_loss_mask[t] = 1 means:
+  - the model output at position t should predict the next formula token
+
+This is compatible with:
+- pre-shifted labels
+- unshifted CE in the loss
+
+If loss owns the shift
+Then formula_loss_mask must instead mean:
+- labels[t] is a target token that should be predicted
+
+That is a different semantic contract.
+
+Padding / ignore index
+Padding behavior should remain safe if implemented carefully:
+- collate already pads labels with -100
+- loss should still use ignore_index=-100
+
+But the “no supervised token” validation must move to:
+- shifted_labels.ne(ignore_index)
+
+because pre-shift masking could leave a token that disappears after shifting.
+
+EOS supervision
+This must be verified explicitly.
+Current contract supervises EOS because:
+- the prediction position before EOS gets a label of EOS
+
+After moving to unshifted labels:
+- EOS must remain included in the target region before shifting
+- otherwise EOS prediction gets silently dropped
+
+This is one of the main edge cases to preserve.
+
+7. JEPA mode vs SymReg mode impact
+
+Both modes rely on _compute_autoregressive_loss():
+
+- symreg
+  - returns only autoregressive loss
+- jepa
+  - returns total loss with AR + JEPA term
+
+So any label/mask shift refactor changes the AR component in both modes.
+
+What does not change:
+- JEPA predictor embedding extraction
+- JEPA target embedding extraction
+- additive attention masking
+- generation procedure
+
+What does change:
+- teacher-forced token accuracy
+- teacher-forced eval target/pred alignment
+- the meaning of labels and formula_loss_mask in both packed contracts
+
+8. Impact on evaluation paths
+
+Teacher-forced evaluation
+Depends on current same-position alignment.
+Will need updating if label semantics change.
+
+Affected code:
+- _compute_token_accuracy(...)
+- evaluate(...) teacher-forced target/pred collection
+
+Generation-based evaluation
+Does not depend on current label alignment.
+It uses:
+- prompt-only generation
+- generated token sequences
+- target formula sequences extracted from packed input ids
+
+So generation metrics should remain logically unchanged.
+
+Validation loss during training
+Will change only insofar as the AR loss alignment changes.
+No structural trainer redesign is needed, but the metric helpers must stay consistent with the loss.
+
+9. Risks / edge cases
+
+1. Double shift
+- biggest risk
+- if loss shifts but packer still pre-shifts labels, all AR supervision moves one token too far
+
+2. Mask misalignment
+- if formula_loss_mask remains source-position aligned while labels become unshifted, masking will be wrong
+
+3. Dropping EOS supervision
+- easy to do accidentally after moving the shift into the loss
+
+4. Teacher-forced metrics silently becoming inconsistent
+- loss could be fixed while token accuracy still measures the old alignment
+
+5. Synthetic test fixtures becoming misleading
+- current test fixtures are built around pre-shifted labels
+
+6. Docs/spec drift
+- AGENTS currently documents the existing pre-shifted label contract
+
+10. Suggested tests
+
+Loss tests
+Update / add in tests/test_loss_function.py:
+
+1. Shifted CE correctness
+- build unshifted labels
+- apply mask
+- manually compute CE on logits[:, :-1] vs labels[:, 1:]
+
+2. Ignore index after shift
+- ensure masked or padded tokens remain ignored after shifting
+
+3. EOS still supervised
+- construct a short example where EOS should be predicted
+- verify CE includes EOS target
+
+4. No supervised token after shift
+- verify error is raised when shifted target region is empty
+
+Dataset/packer tests
+Update / add in tests/test_dataset_loader.py:
+
+5. New label semantics
+- verify labels are no longer pre-shifted if Option B is chosen
+- verify formula_loss_mask marks target token positions, not prediction positions
+
+6. Mask relation
+- verify formula region and EOS handling remain correct
+
+Trainer tests
+Update / add in tests/test_llm_trainer.py:
+
+7. Teacher-forced token accuracy matches shifted target alignment
+- build a small known example
+- verify accuracy equals expected next-token accuracy
+
+8. Evaluate teacher-forced targets/predictions use shifted alignment
+- check evaluation arrays correspond to actual next-token targets
+
+9. JEPA mode still computes total / AR / JEPA loss correctly
+- ensure JEPA embedding outputs remain unaffected while AR alignment changes
+
+11. Assumptions that must be verified before implementation
+
+1. Desired ownership boundary
+- Do you actually want the loss to own the causal shift?
+- Right now the packer owns it.
+
+2. AGENTS should change if Option B is chosen
+- current spec says labels are already aligned for next-token prediction
+- that would need updating
+
+3. EOS should remain part of the supervised target region
+- current behavior implies yes
+- implementation must preserve that
+
+4. Custom metric callables
+- if any external metric function depends on the current (logits, shifted_labels, source-position mask) contract, it will need adaptation
+
+Recommended implementation direction
+
+My recommendation is to not patch the loss in isolation.
+
+If you want the canonical paper-style loss implementation, the correct plan is:
+
+1. change DatasetPacker to emit unshifted labels and target-position masks
+2. change LLMJEPALoss to shift internally
+3. change trainer teacher-forced metrics/eval to use the same shifted alignment
+4. update tests and AGENTS accordingly
+
+If you do only step 2, the repo will be wrong.

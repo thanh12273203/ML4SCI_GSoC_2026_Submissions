@@ -1,16 +1,16 @@
 from dataclasses import dataclass, field
-from typing import Dict
+from typing import Dict, List
 
 
 @dataclass
 class TrainConfig:
     task_mode: str = 'symreg'
-    batch_size: int = 8
-    criterion: dict = field(default_factory=lambda: {'name': 'cross_entropy_loss', 'kwargs': {}})
-    optimizer: dict = field(default_factory=lambda: {'name': 'adam', 'kwargs': {'lr': 1e-3, 'eps': 1e-4}})
-    optimizer_wrapper: dict = None
-    scheduler: dict = None
-    callbacks: list = None
+    batch_size: int = 800
+    criterion: Dict = field(default_factory=lambda: {'name': 'cross_entropy_loss', 'kwargs': {}})
+    optimizer: Dict = field(default_factory=lambda: {'name': 'adam', 'kwargs': {'lr': 1e-3, 'eps': 1e-4}})
+    optimizer_wrapper: Dict = None
+    scheduler: Dict = None
+    callbacks: List = None
     num_epochs: int = 50
     start_epoch: int = 0
     logging_dir: str = 'logs'

@@ -338,11 +338,60 @@ def test_llm_trainer_supports_step_based_validation() -> None:
 
         history, _ = trainer.train()
         assert len(history['epoch']) == 2
+        assert history['eval_strategy'] == 'steps'
+        assert history['step'] == [1, 2]
         assert history['epoch'][0] == 0.5
         assert history['epoch'][1] == 1.0
         assert len(history['val_loss']) == 2
         assert len(history['val_sequence_exact_match']) == 2
         assert abs(trainer.optimizer.param_groups[0]['lr'] - 2.5e-4) < 1e-12
+    finally:
+        shutil.rmtree(logging_dir, ignore_errors=True)
+
+
+def test_llm_trainer_runs_early_stopping_on_validation_events() -> None:
+    logging_dir = _build_logging_dir()
+    try:
+        model = PerfectSymregModel()
+        train_dataset = PackedExampleDataset([
+            _build_symreg_example(0),
+            _build_symreg_example(2)
+        ])
+        val_dataset = PackedExampleDataset([_build_symreg_example(4)])
+        test_dataset = PackedExampleDataset([_build_symreg_example(6)])
+        trainer = LLMTrainer(
+            model=model,
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            test_dataset=test_dataset,
+            task_mode='symreg',
+            batch_size=1,
+            criterion={'name': 'llm_jepa_loss', 'kwargs': {'lambda_jepa': 0.25}},
+            optimizer={'name': 'adam', 'kwargs': {'lr': 1e-3}},
+            callbacks=[
+                {
+                    'name': 'early_stopping',
+                    'kwargs': {
+                        'monitor': 'val_loss',
+                        'mode': 'min',
+                        'patience': 0,
+                        'min_delta': 1e-6,
+                        'restore_best_weights': False
+                    }
+                }
+            ],
+            num_epochs=2,
+            eval_strategy='steps',
+            eval_steps=1,
+            logging_dir=str(logging_dir),
+            progress_bar=False,
+            save_best=False,
+            save_ckpt=False
+        )
+
+        history, _ = trainer.train()
+        assert len(history['epoch']) == 2
+        assert history['epoch'] == [0.5, 1.0]
     finally:
         shutil.rmtree(logging_dir, ignore_errors=True)
 

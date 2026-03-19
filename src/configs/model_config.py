@@ -4,7 +4,7 @@ from typing import Dict, Optional
 
 @dataclass
 class TransformerConfig:
-    vocab_size: int = 160
+    vocab_size: int = 161
     pad_token_id: int = 0
     pred_token_id: Optional[int] = None
     max_seq_len: int = 512

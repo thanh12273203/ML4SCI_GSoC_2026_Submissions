@@ -3,7 +3,7 @@
 set -euo pipefail
 
 CONFIG_PATH="${1:-./configs/JEPA_pretraining.yaml}"
-CHECKPOINT_PATH="${2:-./logs/jepa_pretraining/LLMJEPATransformer/best/pid17352_20260317-120345.pt}"
+CHECKPOINT_PATH="${2:-./logs/jepa_pretraining/LLMJEPATransformer/best/pid30984_20260317-225159.pt}"
 SEED="${3:-42}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
