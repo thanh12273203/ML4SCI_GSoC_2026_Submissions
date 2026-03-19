@@ -36,12 +36,12 @@ train:
       kwargs:
         monitor: 'val_loss'
         mode: 'min'
-        patience: 5
+        patience: 2
         min_delta: 0.0001
   logging_dir: 'logs/jepa_pretraining'
   logging_steps: 1000
   eval_strategy: 'steps'
-  eval_steps: 1000
+  eval_steps: 10000
   progress_bar: true
   save_best: true
   save_ckpt: true

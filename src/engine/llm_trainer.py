@@ -117,7 +117,7 @@ class LLMTrainer(Trainer):
         save_best: bool, optional
             Whether to save the best validation checkpoint.
         save_ckpt: bool, optional
-            Whether to save per-epoch checkpoints.
+            Whether to save checkpoints on validation events.
         save_fig: bool, optional
             Whether to save evaluation plots.
         num_workers: int, optional
@@ -125,9 +125,6 @@ class LLMTrainer(Trainer):
         pin_memory: bool, optional
             DataLoader pin-memory override.
         """
-        if task_mode not in {'jepa', 'symreg'}:
-            raise ValueError("task_mode must be either 'jepa' or 'symreg'.")
-
         self.rank = 0
         self.world_size = 1
         if is_available() and is_initialized():
@@ -318,6 +315,9 @@ class LLMTrainer(Trainer):
         self.best_model_path = os.path.join(self.best_models_dir, f'{self.run_name}.pt') if self.save_best else None
         self.checkpoint_path = os.path.join(self.checkpoints_dir, f'{self.run_name}.pt') if self.save_ckpt else None
         self.logging_path = os.path.join(self.loggings_dir, f'{self.run_name}.csv')
+        self._resume_global_step = 0
+        self._resume_batch_offset = 0
+        self._resume_epoch_state = None
 
     @property
     def model_module(self) -> nn.Module:
@@ -343,6 +343,55 @@ class LLMTrainer(Trainer):
             raise ValueError("eval_strategy must be either 'epoch' or 'steps'.")
         if self.eval_strategy == 'steps' and int(self.eval_steps) <= 0:
             raise ValueError("eval_steps must be greater than 0 when eval_strategy='steps'.")
+
+    def save_checkpoint(
+        self,
+        epoch: int,
+        global_step: Optional[int] = None,
+        epoch_progress: Optional[float] = None,
+        epoch_state: Optional[Dict[str, float]] = None
+    ) -> None:
+        model_state = self.model_module.state_dict()
+        if self.checkpoint_path and self.rank == 0:
+            checkpoint = {
+                'run_name': self.run_name,
+                'epoch': epoch,
+                'global_step': int(global_step) if global_step is not None else None,
+                'epoch_progress': float(epoch_progress) if epoch_progress is not None else None,
+                'epoch_state': dict(epoch_state) if epoch_state is not None else None,
+                'model_state_dict': model_state,
+                'optimizer_state_dict': self.optimizer.state_dict(),
+                'scheduler_state_dict': self.scheduler.state_dict() if self.scheduler else None,
+                'history': self.history
+            }
+            torch.save(checkpoint, self.checkpoint_path)
+
+    def load_checkpoint(self, checkpoint_path: str) -> None:
+        checkpoint = torch.load(checkpoint_path, map_location=self.device)
+        self._set_logging_paths(checkpoint['run_name'])
+        self.model_module.load_state_dict(checkpoint['model_state_dict'])
+        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        if self.scheduler is not None and checkpoint['scheduler_state_dict'] is not None:
+            self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+
+        self.history = checkpoint['history']
+        val_history = self.history.get('val_loss', [])
+        self.best_val_loss = min(val_history) if val_history else float('inf')
+
+        loader_length = max(len(self.train_loader), 1)
+        global_step = checkpoint.get('global_step')
+        if global_step is None:
+            self.start_epoch = checkpoint['epoch'] + 1
+            self._resume_global_step = self.start_epoch * loader_length
+            self._resume_batch_offset = 0
+            self._resume_epoch_state = None
+        else:
+            self._resume_global_step = int(global_step)
+            self.start_epoch = self._resume_global_step // loader_length
+            self._resume_batch_offset = self._resume_global_step % loader_length
+            self._resume_epoch_state = checkpoint.get('epoch_state')
+
+        self._log_header_written = os.path.exists(self.logging_path) and os.path.getsize(self.logging_path) > 0
 
     def _set_model_task_mode(self) -> None:
         if hasattr(self.model_module, 'task_mode'):
@@ -923,8 +972,10 @@ class LLMTrainer(Trainer):
 
     def _finalize_validation_event(
         self,
+        epoch_index: int,
         epoch_progress: float,
         global_step: int,
+        epoch_state: Dict[str, float],
         train_metrics: Dict[str, float],
         val_metrics: Dict[str, float]
     ) -> Dict[str, float]:
@@ -971,6 +1022,14 @@ class LLMTrainer(Trainer):
             'learning_rate': current_lr
         }
         self.log_csv(logs)
+        if self.save_ckpt:
+            self.save_checkpoint(
+                epoch=epoch_index,
+                global_step=global_step,
+                epoch_progress=epoch_progress,
+                epoch_state=epoch_state
+            )
+            
         return logs
 
     def _step_scheduler(self, val_metrics: Dict[str, float]) -> None:
@@ -1024,7 +1083,7 @@ class LLMTrainer(Trainer):
                 callback.on_train_begin(trainer=self)
 
             total_steps = self.num_epochs * len(self.train_loader)
-            start_step = self.start_epoch * len(self.train_loader)
+            start_step = self._resume_global_step
             if self.progress_bar and self.rank == 0:
                 global_bar = tqdm(
                     total=total_steps,
@@ -1053,12 +1112,19 @@ class LLMTrainer(Trainer):
 
                 self._set_model_task_mode()
                 self.model.train()
-                epoch_state = self._init_epoch_state()
+                if epoch == self.start_epoch and self._resume_batch_offset > 0 and self._resume_epoch_state is not None:
+                    epoch_state = dict(self._resume_epoch_state)
+                else:
+                    epoch_state = self._init_epoch_state()
                 last_eval_step = None
                 last_logs = None
                 should_stop = False
+                resume_batch_offset = self._resume_batch_offset if epoch == self.start_epoch else 0
 
                 for batch_idx, batch in enumerate(self.train_loader):
+                    if batch_idx < resume_batch_offset:
+                        continue
+
                     batch = self._move_batch_to_device(batch)
                     self.optimizer.zero_grad()
 
@@ -1105,8 +1171,10 @@ class LLMTrainer(Trainer):
                         val_metrics = self._run_validation_loop()
                         epoch_progress = epoch + ((batch_idx + 1) / max(len(self.train_loader), 1))
                         last_logs = self._finalize_validation_event(
+                            epoch_index=epoch,
                             epoch_progress=epoch_progress,
                             global_step=step,
+                            epoch_state=epoch_state,
                             train_metrics=train_metrics,
                             val_metrics=val_metrics
                         )
@@ -1116,15 +1184,18 @@ class LLMTrainer(Trainer):
                             break
 
                 if should_stop:
-                    self.save_checkpoint(epoch)
                     break
 
+                self._resume_batch_offset = 0
+                self._resume_epoch_state = None
                 train_metrics = self._reduce_epoch_state(epoch_state)
                 if self.eval_strategy == 'epoch':
                     val_metrics = self._run_validation_loop()
                     last_logs = self._finalize_validation_event(
+                        epoch_index=epoch,
                         epoch_progress=epoch + 1,
                         global_step=(epoch + 1) * len(self.train_loader),
+                        epoch_state=epoch_state,
                         train_metrics=train_metrics,
                         val_metrics=val_metrics
                     )
@@ -1134,14 +1205,14 @@ class LLMTrainer(Trainer):
                     if last_eval_step != epoch_final_step:
                         val_metrics = self._run_validation_loop()
                         last_logs = self._finalize_validation_event(
+                            epoch_index=epoch,
                             epoch_progress=epoch + 1,
                             global_step=epoch_final_step,
+                            epoch_state=epoch_state,
                             train_metrics=train_metrics,
                             val_metrics=val_metrics
                         )
                         should_stop = self._run_validation_callbacks(epoch=epoch, logs=last_logs)
-
-                self.save_checkpoint(epoch)
 
                 if should_stop:
                     break

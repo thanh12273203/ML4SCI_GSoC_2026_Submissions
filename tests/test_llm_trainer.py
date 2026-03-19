@@ -3,6 +3,7 @@ import shutil
 import uuid
 from pathlib import Path
 from typing import Dict, List
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -60,6 +61,61 @@ class PerfectSymregModel(nn.Module):
             logits[batch_index, -1, 2] = 1000.0 if seq_len >= separator_position + 3 else logits[batch_index, -1, 2]
 
         return logits
+
+
+class BatchSensitiveSymregModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.dummy = nn.Parameter(torch.zeros(1))
+        self.task_mode = 'symreg'
+        self.pad_token_id = 0
+        self.pred_token_id = 9
+        self.num_heads = 1
+        self.max_seq_len = 16
+        self.vocab_size = 32
+
+    def forward(self, input_ids: torch.Tensor, attn_mask: torch.Tensor = None) -> torch.Tensor:
+        batch_size, seq_len = input_ids.shape
+        logits = torch.full(
+            (batch_size, seq_len, self.vocab_size),
+            fill_value=-6.0,
+            dtype=torch.float32,
+            device=input_ids.device
+        )
+        logits = logits + self.dummy.view(1, 1, 1) * 0.0
+
+        for batch_index in range(batch_size):
+            control_token = int(input_ids[batch_index, 1].item())
+            base_logit = 6.0 if control_token < 12 else 1.5
+            next_position = seq_len - 1
+            if next_position == 3:
+                logits[batch_index, next_position, 20] = base_logit
+            elif next_position == 4:
+                logits[batch_index, next_position, 21] = base_logit
+            elif next_position >= 5:
+                logits[batch_index, next_position, 2] = base_logit
+
+        return logits
+
+
+class StopAfterFirstValidation:
+    def __init__(self) -> None:
+        self.should_stop = False
+        self._num_events = 0
+
+    def on_train_begin(self, trainer: LLMTrainer) -> None:
+        return None
+
+    def on_epoch_begin(self, epoch: int, trainer: LLMTrainer) -> None:
+        return None
+
+    def on_epoch_end(self, epoch: int, trainer: LLMTrainer, logs: Dict[str, float]) -> None:
+        self._num_events += 1
+        if self._num_events >= 1:
+            self.should_stop = True
+
+    def on_train_end(self, trainer: LLMTrainer) -> None:
+        return None
 
 
 def _build_symreg_example(length_offset: int = 0) -> Dict[str, object]:
@@ -345,6 +401,129 @@ def test_llm_trainer_supports_step_based_validation() -> None:
         assert len(history['val_loss']) == 2
         assert len(history['val_sequence_exact_match']) == 2
         assert abs(trainer.optimizer.param_groups[0]['lr'] - 2.5e-4) < 1e-12
+    finally:
+        shutil.rmtree(logging_dir, ignore_errors=True)
+
+
+def test_llm_trainer_saves_checkpoints_on_step_validation_events() -> None:
+    logging_dir = _build_logging_dir()
+    try:
+        model = PerfectSymregModel()
+        train_dataset = PackedExampleDataset([
+            _build_symreg_example(0),
+            _build_symreg_example(2)
+        ])
+        val_dataset = PackedExampleDataset([_build_symreg_example(4)])
+        test_dataset = PackedExampleDataset([_build_symreg_example(6)])
+        trainer = LLMTrainer(
+            model=model,
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            test_dataset=test_dataset,
+            task_mode='symreg',
+            batch_size=1,
+            criterion={'name': 'llm_jepa_loss', 'kwargs': {'lambda_jepa': 0.25}},
+            optimizer={'name': 'adam', 'kwargs': {'lr': 1e-3}},
+            num_epochs=1,
+            eval_strategy='steps',
+            eval_steps=1,
+            logging_dir=str(logging_dir),
+            progress_bar=False,
+            save_best=True,
+            save_ckpt=True
+        )
+
+        with patch.object(trainer, 'save_checkpoint', wraps=trainer.save_checkpoint) as save_checkpoint_mock:
+            history, _ = trainer.train()
+
+        assert save_checkpoint_mock.call_count == 2
+        assert history['step'] == [1, 2]
+        assert trainer.checkpoint_path is not None
+        assert trainer.best_model_path is not None
+        assert Path(trainer.checkpoint_path).exists()
+        assert Path(trainer.best_model_path).exists()
+    finally:
+        shutil.rmtree(logging_dir, ignore_errors=True)
+
+
+def test_llm_trainer_resumes_from_step_based_checkpoint() -> None:
+    logging_dir = _build_logging_dir()
+    try:
+        train_dataset = PackedExampleDataset([
+            _build_symreg_example(0),
+            _build_symreg_example(2)
+        ])
+        val_dataset = PackedExampleDataset([_build_symreg_example(4)])
+        test_dataset = PackedExampleDataset([_build_symreg_example(6)])
+        reference_trainer = LLMTrainer(
+            model=BatchSensitiveSymregModel(),
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            test_dataset=test_dataset,
+            task_mode='symreg',
+            batch_size=1,
+            criterion={'name': 'llm_jepa_loss', 'kwargs': {'lambda_jepa': 0.25}},
+            optimizer={'name': 'adam', 'kwargs': {'lr': 1e-3}},
+            num_epochs=1,
+            eval_strategy='steps',
+            eval_steps=1,
+            logging_dir=str(logging_dir),
+            progress_bar=False,
+            save_best=False,
+            save_ckpt=False
+        )
+        reference_history, _ = reference_trainer.train()
+
+        first_trainer = LLMTrainer(
+            model=BatchSensitiveSymregModel(),
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            test_dataset=test_dataset,
+            task_mode='symreg',
+            batch_size=1,
+            criterion={'name': 'llm_jepa_loss', 'kwargs': {'lambda_jepa': 0.25}},
+            optimizer={'name': 'adam', 'kwargs': {'lr': 1e-3}},
+            num_epochs=1,
+            eval_strategy='steps',
+            eval_steps=1,
+            logging_dir=str(logging_dir),
+            progress_bar=False,
+            save_best=False,
+            save_ckpt=True
+        )
+        first_trainer.callbacks = [StopAfterFirstValidation()]
+
+        history, _ = first_trainer.train()
+        assert history['step'] == [1]
+        assert first_trainer.checkpoint_path is not None
+        assert Path(first_trainer.checkpoint_path).exists()
+
+        resumed_trainer = LLMTrainer(
+            model=BatchSensitiveSymregModel(),
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            test_dataset=test_dataset,
+            task_mode='symreg',
+            batch_size=1,
+            criterion={'name': 'llm_jepa_loss', 'kwargs': {'lambda_jepa': 0.25}},
+            optimizer={'name': 'adam', 'kwargs': {'lr': 1e-3}},
+            num_epochs=1,
+            eval_strategy='steps',
+            eval_steps=1,
+            logging_dir=str(logging_dir),
+            progress_bar=False,
+            save_best=False,
+            save_ckpt=False
+        )
+
+        resumed_trainer.load_checkpoint(first_trainer.checkpoint_path)
+        assert resumed_trainer.start_epoch == 0
+
+        resumed_history, _ = resumed_trainer.train()
+        assert resumed_history['step'] == [1, 2]
+        assert resumed_history['train_loss'] == reference_history['train_loss']
+        assert resumed_history['train_ar_loss'] == reference_history['train_ar_loss']
+        assert resumed_history['train_token_acc'] == reference_history['train_token_acc']
     finally:
         shutil.rmtree(logging_dir, ignore_errors=True)
 
