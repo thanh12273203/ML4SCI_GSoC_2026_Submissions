@@ -114,7 +114,7 @@ class CausalTransformerBlock(nn.Module):
         num_heads: int = 8,
         feedforward_dim: int = 1024,
         dropout: float = 0.1
-    ) -> None:
+    ):
         super().__init__()
         self.self_attn = nn.MultiheadAttention(
             embed_dim=embed_dim,
@@ -179,7 +179,7 @@ class CausalTransformerBackbone(nn.Module):
         num_heads: int = 8,
         feedforward_dim: int = 1024,
         dropout: float = 0.1
-    ) -> None:
+    ):
         super().__init__()
         self.layers = nn.ModuleList([
             CausalTransformerBlock(
@@ -257,7 +257,7 @@ class LLMJEPATransformer(nn.Module):
         embed_dim: Optional[int] = None,
         dropout: Optional[float] = None,
         task_mode: Optional[str] = None
-    ) -> None:
+    ):
         super().__init__()
 
         if config is not None:
@@ -271,10 +271,10 @@ class LLMJEPATransformer(nn.Module):
             self.dropout = dropout if dropout is not None else config.dropout
             self.task_mode = task_mode if task_mode is not None else config.task_mode
         else:
-            self.vocab_size = vocab_size if vocab_size is not None else 160
+            self.vocab_size = vocab_size if vocab_size is not None else 161
             self.pad_token_id = pad_token_id if pad_token_id is not None else 0
             self.pred_token_id = pred_token_id if pred_token_id is not None else None
-            self.max_seq_len = max_seq_len if max_seq_len is not None else 512
+            self.max_seq_len = max_seq_len if max_seq_len is not None else 2000
             self.num_layers = num_layers if num_layers is not None else 6
             self.num_heads = num_heads if num_heads is not None else 8
             self.embed_dim = embed_dim if embed_dim is not None else 256
@@ -300,6 +300,30 @@ class LLMJEPATransformer(nn.Module):
             dropout=self.dropout
         )
         self.fc = nn.Linear(self.embed_dim, self.vocab_size)
+
+    def _encode(
+        self,
+        input_ids: Tensor,
+        attn_mask: Optional[Tensor] = None,
+        additive_attn_mask: Optional[Tensor] = None
+    ) -> Tuple[Tensor, Tensor]:
+        key_padding_mask, combined_attn_mask = prepare_attn_masks(
+            input_ids=input_ids,
+            pad_token_id=self.pad_token_id,
+            additive_attn_mask=additive_attn_mask,
+            attn_mask=attn_mask,
+            num_heads=self.num_heads,
+            dtype=torch.float32
+        )
+
+        hidden_states = self.embedding(input_ids)
+        hidden_states = self.encoding(hidden_states)
+        hidden_states = self.backbone(
+            x=hidden_states,
+            key_padding_mask=key_padding_mask,
+            attn_mask=combined_attn_mask
+        )
+        return hidden_states, key_padding_mask
 
     def _extract_jepa_embeddings(
         self,
@@ -351,32 +375,33 @@ class LLMJEPATransformer(nn.Module):
         attn_mask: Optional[Tensor] = None,
         additive_attn_mask: Optional[Tensor] = None
     ) -> Union[Tensor, Tuple[Tensor, Tensor, Tensor]]:
-        key_padding_mask, combined_attn_mask = prepare_attn_masks(
-            input_ids=input_ids,
-            pad_token_id=self.pad_token_id,
-            additive_attn_mask=additive_attn_mask,
-            attn_mask=attn_mask,
-            num_heads=self.num_heads,
-            dtype=torch.float32
-        )
         if self.task_mode == 'jepa' and additive_attn_mask is None:
             raise ValueError("additive_attn_mask must be provided in JEPA mode.")
 
-        hidden_states = self.embedding(input_ids)
-        hidden_states = self.encoding(hidden_states)
-        hidden_states = self.backbone(
-            x=hidden_states,
-            key_padding_mask=key_padding_mask,
-            attn_mask=combined_attn_mask
-        )
-        logits = self.fc(hidden_states)
-
         if self.task_mode == 'jepa':
-            predictor_embedding, target_embedding = self._extract_jepa_embeddings(
-                hidden_states=hidden_states,
+            lm_hidden_states, _ = self._encode(
                 input_ids=input_ids,
-                key_padding_mask=key_padding_mask
+                attn_mask=attn_mask,
+                additive_attn_mask=None
+            )
+            logits = self.fc(lm_hidden_states)
+
+            jepa_hidden_states, jepa_key_padding_mask = self._encode(
+                input_ids=input_ids,
+                attn_mask=attn_mask,
+                additive_attn_mask=additive_attn_mask
+            )
+            predictor_embedding, target_embedding = self._extract_jepa_embeddings(
+                hidden_states=jepa_hidden_states,
+                input_ids=input_ids,
+                key_padding_mask=jepa_key_padding_mask
             )
             return logits, predictor_embedding, target_embedding
 
+        hidden_states, _ = self._encode(
+            input_ids=input_ids,
+            attn_mask=attn_mask,
+            additive_attn_mask=additive_attn_mask
+        )
+        logits = self.fc(hidden_states)
         return logits

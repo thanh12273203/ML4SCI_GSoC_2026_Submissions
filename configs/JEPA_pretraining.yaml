@@ -10,12 +10,13 @@ data:
   data_root: 'data/Feynman_with_units'
   tokenizer_config_path: 'logs/tokenizer_config.json'
   vocab_path: 'logs/vocab.json'
-  num_samples: 125
+  num_samples: 40
   split_ratio: [0.8, 0.1, 0.1]
 
 train:
   task_mode: 'jepa'
   batch_size: 800
+  files_per_step: 20
   num_epochs: 1
   criterion:
     name: 'llm_jepa_loss'

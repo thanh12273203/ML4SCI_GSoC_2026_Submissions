@@ -27,8 +27,9 @@ class FeynmanDataset(Dataset):
     task_mode: str
         One of `'jepa'` or `'symreg'`.
     num_samples: int, optional
-        Number of numeric rows sampled per packed example. Defaults to the
-        tokenizer configuration.
+        Number of numeric rows sampled per packed example in standard or
+        deterministic evaluation mode. Defaults to the tokenizer
+        configuration.
     records: Sequence[EquationRecord], optional
         Preselected equation records to expose through this dataset. When not
         provided, all records resolvable under `dataset_dir` are used.
@@ -42,7 +43,7 @@ class FeynmanDataset(Dataset):
         task_mode: str = 'jepa',
         num_samples: int = None,
         records: Sequence[EquationRecord] = None
-    ) -> None:
+    ):
         if task_mode not in {'jepa', 'symreg'}:
             raise ValueError("task_mode must be either 'jepa' or 'symreg'.")
 
@@ -84,16 +85,19 @@ class FeynmanDataset(Dataset):
 
         self.num_train_files = len(self.records)
         self.rows_per_file = None
+        self.files_per_step = None
         self.local_examples_per_step = None
         self.epoch_steps = None
-        self._balanced_batching_enabled = False
+        self._train_batching_enabled = False
+        self._deterministic_eval_enabled = False
         self._rank = 0
         self._world_size = 1
-        self._local_record_indices = list(range(len(self.records)))
+        self._epoch_step_record_indices = None
         self._epoch_row_references = None
+        self._eval_row_references = None
 
     def __len__(self) -> int:
-        if self._balanced_batching_enabled:
+        if self._train_batching_enabled:
             return int(self.epoch_steps) * int(self.local_examples_per_step)
 
         return len(self.records)
@@ -102,12 +106,25 @@ class FeynmanDataset(Dataset):
         if index < 0 or index >= len(self):
             raise IndexError("FeynmanDataset index is out of range.")
 
-        if self._balanced_batching_enabled:
+        if self._train_batching_enabled:
             step_index = index // int(self.local_examples_per_step)
             local_record_offset = index % int(self.local_examples_per_step)
-            record_index = self._local_record_indices[local_record_offset]
+            cycle_index = step_index // int(self.num_train_files // self.files_per_step)
+            record_index = int(self._epoch_step_record_indices[step_index][local_record_offset])
             record = self.records[record_index]
-            row_references = self._epoch_row_references[record_index][step_index]
+            row_references = self._epoch_row_references[record_index][cycle_index]
+            x_raw, y_raw = self.sample_reader.read_rows_by_reference(
+                record=record,
+                row_references=row_references,
+            )
+            packed_example = self.packer.build_example_from_arrays(
+                record=record,
+                x_raw=x_raw,
+                y_raw=y_raw,
+            )
+        elif self._deterministic_eval_enabled:
+            record = self.records[index]
+            row_references = self._eval_row_references[index]
             x_raw, y_raw = self.sample_reader.read_rows_by_reference(
                 record=record,
                 row_references=row_references,
@@ -135,48 +152,59 @@ class FeynmanDataset(Dataset):
         )
         return task_example
 
-    def configure_balanced_batching(
+    def configure_train_batching(
         self,
         total_rows_per_step: int,
+        files_per_step: int,
         world_size: int = 1,
         rank: int = 0
     ) -> None:
         if total_rows_per_step <= 0:
             raise ValueError('total_rows_per_step must be positive.')
+        if files_per_step <= 0:
+            raise ValueError('files_per_step must be positive.')
         if world_size <= 0:
             raise ValueError('world_size must be positive.')
         if rank < 0 or rank >= world_size:
             raise ValueError("rank must be within [0, world_size).")
         if self.num_train_files == 0:
-            raise ValueError("Balanced batching requires at least one equation file.")
-        if total_rows_per_step % self.num_train_files != 0:
+            raise ValueError("Train batching requires at least one equation file.")
+        if files_per_step > self.num_train_files:
             raise ValueError(
-                "total_rows_per_step must be divisible by the number of train files "
-                f"({self.num_train_files})."
+                f"files_per_step ({files_per_step}) cannot exceed the number of train files ({self.num_train_files})."
             )
-        if self.num_train_files % world_size != 0:
+        if total_rows_per_step % files_per_step != 0:
             raise ValueError(
-                "The number of train files must be divisible by world_size for balanced batching."
+                "total_rows_per_step must be divisible by files_per_step."
+            )
+        if self.num_train_files % files_per_step != 0:
+            raise ValueError(
+                "The number of train files must be divisible by files_per_step for train batching."
+            )
+        if files_per_step % world_size != 0:
+            raise ValueError(
+                "files_per_step must be divisible by world_size for train batching."
             )
 
-        self.rows_per_file = total_rows_per_step // self.num_train_files
+        self.rows_per_file = total_rows_per_step // files_per_step
         if self.rows_per_file <= 0:
-            raise ValueError("Balanced batching requires at least one row per file.")
+            raise ValueError("Train batching requires at least one row per selected file.")
 
-        self._balanced_batching_enabled = True
+        self.files_per_step = int(files_per_step)
+        self._train_batching_enabled = True
+        self._deterministic_eval_enabled = False
         self._world_size = world_size
         self._rank = rank
-        self._local_record_indices = list(range(rank, self.num_train_files, world_size))
-        self.local_examples_per_step = len(self._local_record_indices)
+        self.local_examples_per_step = self.files_per_step // world_size
         self.reset_epoch_sampling(epoch=0)
 
     def reset_epoch_sampling(self, epoch: int = 0) -> None:
-        if not self._balanced_batching_enabled:
+        if not self._train_batching_enabled:
             return
 
         rng = np.random.default_rng(self.config.random_seed + int(epoch))
         row_references_by_record = []
-        epoch_steps = None
+        min_chunks_per_record = None
         for record in self.records:
             row_references = np.asarray(
                 self.sample_reader.get_valid_row_references(record),
@@ -190,31 +218,78 @@ class FeynmanDataset(Dataset):
 
             shuffled_references = np.array(row_references, copy=True)
             rng.shuffle(shuffled_references)
-            record_epoch_steps = int(shuffled_references.size // int(self.rows_per_file))
-            if record_epoch_steps == 0:
+            record_chunk_count = int(shuffled_references.size // int(self.rows_per_file))
+            if record_chunk_count == 0:
                 raise ValueError(
                     f"Equation {record.equation_id} cannot provide one full chunk of {self.rows_per_file} rows."
                 )
 
-            if epoch_steps is None:
-                epoch_steps = record_epoch_steps
+            if min_chunks_per_record is None:
+                min_chunks_per_record = record_chunk_count
             else:
-                epoch_steps = min(epoch_steps, record_epoch_steps)
+                min_chunks_per_record = min(min_chunks_per_record, record_chunk_count)
 
             row_references_by_record.append(shuffled_references)
 
-        if epoch_steps is None or epoch_steps <= 0:
-            raise ValueError("Balanced batching could not build any training steps.")
+        if min_chunks_per_record is None or min_chunks_per_record <= 0:
+            raise ValueError("Train batching could not build any training steps.")
 
-        self.epoch_steps = int(epoch_steps)
+        steps_per_cycle = self.num_train_files // self.files_per_step
+        self.epoch_steps = int(min_chunks_per_record) * int(steps_per_cycle)
         rows_per_file = int(self.rows_per_file)
         self._epoch_row_references = []
         for shuffled_references in row_references_by_record:
-            usable_count = self.epoch_steps * rows_per_file
+            usable_count = int(min_chunks_per_record) * rows_per_file
             trimmed_references = shuffled_references[:usable_count]
             self._epoch_row_references.append(
-                trimmed_references.reshape(self.epoch_steps, rows_per_file)
+                trimmed_references.reshape(int(min_chunks_per_record), rows_per_file)
             )
+
+        step_record_indices = []
+        local_start = self._rank * self.local_examples_per_step
+        local_end = local_start + self.local_examples_per_step
+        for _ in range(int(min_chunks_per_record)):
+            shuffled_record_indices = rng.permutation(self.num_train_files)
+            for offset in range(0, self.num_train_files, self.files_per_step):
+                selected_record_indices = shuffled_record_indices[offset:offset + self.files_per_step]
+                local_record_indices = selected_record_indices[local_start:local_end]
+                step_record_indices.append(local_record_indices.tolist())
+
+        self._epoch_step_record_indices = step_record_indices
+
+    def configure_deterministic_evaluation(
+        self,
+        num_samples: int = None
+    ) -> None:
+        resolved_num_samples = self.num_samples if num_samples is None else int(num_samples)
+        if resolved_num_samples <= 0:
+            raise ValueError('num_samples must be positive for deterministic evaluation.')
+
+        rng = np.random.default_rng(self.config.random_seed)
+        self._eval_row_references = []
+        for record in self.records:
+            row_references = np.asarray(
+                self.sample_reader.get_valid_row_references(record),
+                dtype=np.int64,
+            )
+            if row_references.size < resolved_num_samples:
+                raise ValueError(
+                    f"Equation {record.equation_id} has only {row_references.size} valid rows, "
+                    f"but deterministic evaluation requires {resolved_num_samples}."
+                )
+
+            shuffled_references = np.array(row_references, copy=True)
+            rng.shuffle(shuffled_references)
+            self._eval_row_references.append(shuffled_references[:resolved_num_samples])
+
+        self._deterministic_eval_enabled = True
+        self._train_batching_enabled = False
+        self.files_per_step = None
+        self.rows_per_file = None
+        self.local_examples_per_step = None
+        self.epoch_steps = None
+        self._epoch_step_record_indices = None
+        self._epoch_row_references = None
 
 
 def build_datasets(
@@ -243,7 +318,7 @@ def build_datasets(
         One of `'jepa'` or `'symreg'`.
     num_samples: int, optional
         Number of sampled numeric rows per packed example for validation and
-        test-time packing. Training-time balanced batching may override the
+        test-time packing. Training-time file-subset batching may override the
         per-example row count through the trainer.
     split_ratio: Tuple[float, float, float]
         Train, validation, and test split ratios.

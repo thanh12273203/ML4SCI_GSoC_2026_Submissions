@@ -636,6 +636,7 @@ def test_llm_trainer_configures_feynman_datasets_for_balanced_batching() -> None
             test_dataset=test_dataset,
             task_mode='symreg',
             batch_size=8,
+            files_per_step=2,
             criterion={'name': 'llm_jepa_loss', 'kwargs': {'lambda_jepa': 0.25}},
             optimizer={'name': 'adam', 'kwargs': {'lr': 1e-3}},
             num_epochs=1,
@@ -645,14 +646,18 @@ def test_llm_trainer_configures_feynman_datasets_for_balanced_batching() -> None
             save_ckpt=False
         )
 
-        assert trainer.rows_per_file == 2
-        assert trainer.examples_per_step == 4
-        assert trainer.train_loader.batch_size == 4
+        assert trainer.files_per_step == 2
+        assert trainer.rows_per_file == 4
+        assert trainer.examples_per_step == 2
+        assert trainer.train_loader.batch_size == 2
         assert trainer.val_loader.batch_size == 2
         assert trainer.test_loader.batch_size == 2
-        assert train_dataset.rows_per_file == 2
-        assert val_dataset.rows_per_file == 4
-        assert test_dataset.rows_per_file == 4
+        assert train_dataset.rows_per_file == 4
+        assert train_dataset._train_batching_enabled is True
+        assert val_dataset.rows_per_file is None
+        assert test_dataset.rows_per_file is None
+        assert val_dataset._deterministic_eval_enabled is True
+        assert test_dataset._deterministic_eval_enabled is True
 
         trainer.train()
     finally:

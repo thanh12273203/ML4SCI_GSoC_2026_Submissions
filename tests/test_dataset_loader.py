@@ -286,7 +286,7 @@ def test_feynman_dataset_caches_file_index_for_repeated_sampling(monkeypatch) ->
         shutil.rmtree(root)
 
 
-def test_feynman_dataset_balanced_batching_uses_equal_rows_per_file() -> None:
+def test_feynman_dataset_train_batching_uses_subset_of_files_per_step() -> None:
     root = _make_test_root()
     try:
         metadata_path, data_dir = _write_balanced_fixture(root, num_equations=4, num_rows=12)
@@ -302,23 +302,30 @@ def test_feynman_dataset_balanced_batching_uses_equal_rows_per_file() -> None:
             records=records
         )
 
-        train_dataset.configure_balanced_batching(total_rows_per_step=8)
+        train_dataset.configure_train_batching(total_rows_per_step=8, files_per_step=2)
 
-        assert train_dataset.rows_per_file == 2
-        assert train_dataset.local_examples_per_step == 4
+        assert train_dataset.files_per_step == 2
+        assert train_dataset.rows_per_file == 4
+        assert train_dataset.local_examples_per_step == 2
         assert train_dataset.epoch_steps == 6
-        assert len(train_dataset) == 24
+        assert len(train_dataset) == 12
 
         for example_index in range(train_dataset.local_examples_per_step):
             example = train_dataset[example_index]
             tokens = vocab.decode_ids(example['input_ids'])
-            assert tokens.count('<SAMPLE>') == 2
-            assert tokens.count('<SAMPLE_END>') == 2
+            assert tokens.count('<SAMPLE>') == 4
+            assert tokens.count('<SAMPLE_END>') == 4
+
+        first_step_ids = {
+            train_dataset[example_index]['equation_id']
+            for example_index in range(train_dataset.local_examples_per_step)
+        }
+        assert len(first_step_ids) == 2
     finally:
         shutil.rmtree(root)
 
 
-def test_feynman_dataset_balanced_batching_rejects_indivisible_total_rows() -> None:
+def test_feynman_dataset_train_batching_rejects_invalid_batching_arguments() -> None:
     root = _make_test_root()
     try:
         metadata_path, data_dir = _write_balanced_fixture(root, num_equations=4, num_rows=12)
@@ -335,16 +342,23 @@ def test_feynman_dataset_balanced_batching_rejects_indivisible_total_rows() -> N
         )
 
         try:
-            train_dataset.configure_balanced_batching(total_rows_per_step=10)
+            train_dataset.configure_train_batching(total_rows_per_step=10, files_per_step=3)
         except ValueError as exc:
-            assert 'divisible by the number of train files' in str(exc)
+            assert 'divisible by files_per_step' in str(exc)
         else:
-            raise AssertionError('Expected ValueError for non-divisible total_rows_per_step.')
+            raise AssertionError('Expected ValueError for invalid total_rows_per_step.')
+
+        try:
+            train_dataset.configure_train_batching(total_rows_per_step=9, files_per_step=3)
+        except ValueError as exc:
+            assert 'divisible by files_per_step for train batching' in str(exc)
+        else:
+            raise AssertionError('Expected ValueError for invalid files_per_step.')
     finally:
         shutil.rmtree(root)
 
 
-def test_feynman_dataset_balanced_batching_avoids_within_epoch_repetition() -> None:
+def test_feynman_dataset_train_batching_avoids_within_epoch_repetition() -> None:
     root = _make_test_root()
     try:
         metadata_path, data_dir = _write_balanced_fixture(root, num_equations=4, num_rows=12)
@@ -360,14 +374,40 @@ def test_feynman_dataset_balanced_batching_avoids_within_epoch_repetition() -> N
             records=records
         )
 
-        train_dataset.configure_balanced_batching(total_rows_per_step=8)
+        train_dataset.configure_train_batching(total_rows_per_step=8, files_per_step=2)
         for record_index, chunk_matrix in enumerate(train_dataset._epoch_row_references):
             flattened_references = chunk_matrix.reshape(-1).tolist()
             assert len(flattened_references) == len(set(flattened_references))
-            assert len(flattened_references) == train_dataset.epoch_steps * train_dataset.rows_per_file
+            assert len(flattened_references) == 12
 
             resolved_path = train_dataset.sample_reader.resolve_data_file(train_dataset.records[record_index])
             assert resolved_path.exists()
+    finally:
+        shutil.rmtree(root)
+
+
+def test_feynman_dataset_deterministic_evaluation_returns_stable_examples() -> None:
+    root = _make_test_root()
+    try:
+        metadata_path, data_dir = _write_balanced_fixture(root, num_equations=3, num_rows=12)
+        config = TokenizerConfig(max_variables=4, num_samples_per_equation=3, int_range=8, random_seed=11)
+        vocab = _build_test_vocab(config=config)
+        records = load_equation_records(str(metadata_path), max_variables=config.max_variables)
+        eval_dataset = FeynmanDataset(
+            dataset_dir=str(data_dir),
+            metadata_path=str(metadata_path),
+            config=config,
+            vocab=vocab,
+            task_mode='symreg',
+            records=records
+        )
+
+        eval_dataset.configure_deterministic_evaluation(num_samples=3)
+        first_example = eval_dataset[0]
+        second_example = eval_dataset[0]
+
+        assert first_example['input_ids'] == second_example['input_ids']
+        assert first_example['labels'] == second_example['labels']
     finally:
         shutil.rmtree(root)
 

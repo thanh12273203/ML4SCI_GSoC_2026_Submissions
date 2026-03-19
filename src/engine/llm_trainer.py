@@ -50,6 +50,7 @@ class LLMTrainer(Trainer):
         # Parameters below can override config if supplied explicitly
         task_mode: Optional[str] = None,
         batch_size: Optional[int] = None,
+        files_per_step: Optional[int] = None,
         criterion: Optional[Dict] = None,
         optimizer: Optional[Dict] = None,
         optimizer_wrapper: Optional[Dict] = None,
@@ -90,6 +91,9 @@ class LLMTrainer(Trainer):
             One of `'jepa'` or `'symreg'`.
         batch_size: int, optional
             Batch size override.
+        files_per_step: int, optional
+            Number of training equations selected per optimizer step when using
+            `FeynmanDataset`.
         criterion: Dict, optional
             Loss configuration override.
         optimizer: Dict, optional
@@ -158,6 +162,7 @@ class LLMTrainer(Trainer):
         if config is not None:
             self.task_mode = task_mode if task_mode is not None else config.task_mode
             self.batch_size = batch_size if batch_size is not None else config.batch_size
+            self.files_per_step = files_per_step if files_per_step is not None else config.files_per_step
             criterion_config = criterion if criterion is not None else config.criterion
             optimizer_config = optimizer if optimizer is not None else config.optimizer
             optimizer_wrapper_config = optimizer_wrapper if optimizer_wrapper is not None else config.optimizer_wrapper
@@ -190,6 +195,7 @@ class LLMTrainer(Trainer):
         else:
             self.task_mode = task_mode if task_mode is not None else 'symreg'
             self.batch_size = batch_size if batch_size is not None else 8
+            self.files_per_step = files_per_step if files_per_step is not None else 0
             if criterion is None:
                 raise ValueError("criterion must be provided if config is not supplied.")
             if optimizer is None:
@@ -225,6 +231,10 @@ class LLMTrainer(Trainer):
         self.total_rows_per_step = int(self.batch_size)
         self.num_train_files = len(train_dataset.records) if isinstance(train_dataset, FeynmanDataset) else 0
         self.rows_per_file = None
+        if isinstance(train_dataset, FeynmanDataset):
+            self.files_per_step = int(self.files_per_step) if int(self.files_per_step) > 0 else len(train_dataset.records)
+        else:
+            self.files_per_step = int(self.files_per_step)
         self._configure_dataset_batching(train_dataset, is_train_split=True)
         self._configure_dataset_batching(val_dataset, is_train_split=False)
         if test_dataset is not None:
@@ -407,20 +417,27 @@ class LLMTrainer(Trainer):
         if not isinstance(dataset, FeynmanDataset):
             return
 
-        dataset.configure_balanced_batching(
-            total_rows_per_step=self.total_rows_per_step,
-            world_size=self.world_size,
-            rank=self.rank
-        )
         if is_train_split:
+            dataset.configure_train_batching(
+                total_rows_per_step=self.total_rows_per_step,
+                files_per_step=self.files_per_step,
+                world_size=self.world_size,
+                rank=self.rank
+            )
             self.num_train_files = int(dataset.num_train_files)
             self.rows_per_file = int(dataset.rows_per_file)
+            return
+
+        dataset.configure_deterministic_evaluation(num_samples=dataset.num_samples)
 
     def _resolve_loader_batch_size(self, dataset: Optional[Dataset]) -> int:
         if dataset is None:
             return 0
         if isinstance(dataset, FeynmanDataset):
-            return int(dataset.local_examples_per_step)
+            if dataset._train_batching_enabled:
+                return int(dataset.local_examples_per_step)
+
+            return len(dataset)
 
         return int(self.batch_size)
 
@@ -429,7 +446,7 @@ class LLMTrainer(Trainer):
             return None
         if not self._is_distributed:
             return None
-        if isinstance(dataset, FeynmanDataset):
+        if isinstance(dataset, FeynmanDataset) and dataset._train_batching_enabled:
             return None
 
         return DistributedSampler(dataset, shuffle=shuffle)

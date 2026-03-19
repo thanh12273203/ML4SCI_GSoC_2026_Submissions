@@ -119,6 +119,57 @@ def test_causal_transformer_jepa_target_embedding_excludes_trailing_eos() -> Non
     assert torch.allclose(target_embedding, expected_target_embedding)
 
 
+def test_causal_transformer_jepa_logits_come_from_unmasked_causal_branch() -> None:
+    torch.manual_seed(0)
+    config = TransformerConfig(
+        vocab_size=32,
+        pad_token_id=0,
+        pred_token_id=9,
+        max_seq_len=16,
+        num_layers=2,
+        num_heads=4,
+        embed_dim=16,
+        dropout=0.0,
+        task_mode='jepa'
+    )
+    model = LLMJEPATransformer(config=config)
+    model.eval()
+    input_ids = torch.tensor([
+        [1, 6, 7, 9, 13, 14, 2],
+        [1, 10, 11, 9, 13, 14, 2]
+    ])
+    attn_mask = input_ids.ne(0).long()
+    additive_attn_mask = build_block_additive_attn_mask(
+        input_ids=input_ids,
+        pred_token_id=config.pred_token_id,
+        attn_mask=attn_mask,
+        pad_token_id=config.pad_token_id,
+        num_heads=config.num_heads
+    )
+
+    returned_logits, _, _ = model(
+        input_ids=input_ids,
+        attn_mask=attn_mask,
+        additive_attn_mask=additive_attn_mask
+    )
+
+    causal_hidden_states, _ = model._encode(
+        input_ids=input_ids,
+        attn_mask=attn_mask,
+        additive_attn_mask=None
+    )
+    masked_hidden_states, _ = model._encode(
+        input_ids=input_ids,
+        attn_mask=attn_mask,
+        additive_attn_mask=additive_attn_mask
+    )
+    causal_logits = model.fc(causal_hidden_states)
+    masked_logits = model.fc(masked_hidden_states)
+
+    assert torch.allclose(returned_logits, causal_logits)
+    assert not torch.allclose(returned_logits, masked_logits)
+
+
 def test_causal_transformer_jepa_raises_without_formula_tokens_after_trailing_eos() -> None:
     config = TransformerConfig(
         vocab_size=32,

@@ -6,6 +6,7 @@ from typing import Dict, List
 class TrainConfig:
     task_mode: str = 'symreg'
     batch_size: int = 800
+    files_per_step: int = 0
     criterion: Dict = field(default_factory=lambda: {'name': 'cross_entropy_loss', 'kwargs': {}})
     optimizer: Dict = field(default_factory=lambda: {'name': 'adam', 'kwargs': {'lr': 1e-3, 'eps': 1e-4}})
     optimizer_wrapper: Dict = None
