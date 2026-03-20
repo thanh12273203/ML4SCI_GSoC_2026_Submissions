@@ -7,7 +7,7 @@ from typing import Any, Dict
 @dataclass
 class TokenizerConfig:
     max_variables: int = 10
-    num_samples_per_equation: int = 64
+    num_samples_per_equation: int = 20
     random_seed: int = 0
     num_bins: int = 64
     binning_strategy: str = 'quantile'
@@ -15,12 +15,7 @@ class TokenizerConfig:
     keep_zero_token: bool = False
     int_range: int = 20
     flatten_associative_ops: bool = False
-    use_div_as_pow_neg1: bool = True
-    output_format: str = 'jsonl_gz'
-    artifacts_dir: str = 'artifacts'
-    shard_size: int = 10_000
     eps: float = 1e-12
-    include_attention_mask: bool = True
 
     @classmethod
     def from_dict(cls, payload: Dict[str, Any]) -> 'TokenizerConfig':

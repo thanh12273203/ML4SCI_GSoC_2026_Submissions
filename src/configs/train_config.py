@@ -19,6 +19,8 @@ class TrainConfig:
     eval_strategy: str = 'epoch'
     eval_steps: int = 0
     progress_bar: bool = True
+    best_model_monitor: str = 'val_loss'
+    best_model_mode: str = 'min'
     save_best: bool = True
     save_ckpt: bool = True
     save_fig: bool = False

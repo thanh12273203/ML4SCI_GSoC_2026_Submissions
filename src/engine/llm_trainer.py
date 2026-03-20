@@ -63,6 +63,8 @@ class LLMTrainer(Trainer):
         eval_strategy: Optional[str] = None,
         eval_steps: Optional[int] = None,
         progress_bar: Optional[bool] = None,
+        best_model_monitor: Optional[str] = None,
+        best_model_mode: Optional[str] = None,
         save_best: Optional[bool] = None,
         save_ckpt: Optional[bool] = None,
         save_fig: Optional[bool] = None,
@@ -118,6 +120,12 @@ class LLMTrainer(Trainer):
             Validation interval in optimizer steps when `eval_strategy='steps'`.
         progress_bar: bool, optional
             Whether to show tqdm progress.
+        best_model_monitor: str, optional
+            Validation metric key used to decide which model is written to the
+            `best/` directory.
+        best_model_mode: str, optional
+            Whether lower (`'min'`) or higher (`'max'`) values of
+            `best_model_monitor` are considered better.
         save_best: bool, optional
             Whether to save the best validation checkpoint.
         save_ckpt: bool, optional
@@ -187,6 +195,12 @@ class LLMTrainer(Trainer):
             self.eval_strategy = eval_strategy if eval_strategy is not None else config.eval_strategy
             self.eval_steps = eval_steps if eval_steps is not None else config.eval_steps
             self.progress_bar = progress_bar if progress_bar is not None else config.progress_bar
+            self.best_model_monitor = (
+                best_model_monitor if best_model_monitor is not None else config.best_model_monitor
+            )
+            self.best_model_mode = (
+                best_model_mode if best_model_mode is not None else config.best_model_mode
+            )
             self.save_best = save_best if save_best is not None else config.save_best
             self.save_ckpt = save_ckpt if save_ckpt is not None else config.save_ckpt
             self.save_fig = save_fig if save_fig is not None else config.save_fig
@@ -220,6 +234,8 @@ class LLMTrainer(Trainer):
             self.eval_strategy = eval_strategy if eval_strategy is not None else 'epoch'
             self.eval_steps = eval_steps if eval_steps is not None else 0
             self.progress_bar = progress_bar if progress_bar is not None else True
+            self.best_model_monitor = best_model_monitor if best_model_monitor is not None else 'val_loss'
+            self.best_model_mode = best_model_mode if best_model_mode is not None else 'min'
             self.save_best = save_best if save_best is not None else True
             self.save_ckpt = save_ckpt if save_ckpt is not None else True
             self.save_fig = save_fig if save_fig is not None else False
@@ -227,6 +243,7 @@ class LLMTrainer(Trainer):
             self.pin_memory = pin_memory if pin_memory is not None else False
 
         self._validate_eval_config()
+        self._validate_best_model_config()
 
         self.total_rows_per_step = int(self.batch_size)
         self.num_train_files = len(train_dataset.records) if isinstance(train_dataset, FeynmanDataset) else 0
@@ -300,7 +317,7 @@ class LLMTrainer(Trainer):
             'val_generation_token_acc': [],
             'val_sequence_length_match': []
         }
-        self.best_val_loss = float('inf')
+        self.best_model_score = self._best_model_initial_score()
 
         if isinstance(self.model, DDP):
             self.model_name = self.model.module.__class__.__name__
@@ -354,6 +371,32 @@ class LLMTrainer(Trainer):
         if self.eval_strategy == 'steps' and int(self.eval_steps) <= 0:
             raise ValueError("eval_steps must be greater than 0 when eval_strategy='steps'.")
 
+    def _validate_best_model_config(self) -> None:
+        if self.best_model_mode not in {'min', 'max'}:
+            raise ValueError("best_model_mode must be either 'min' or 'max'.")
+        if not isinstance(self.best_model_monitor, str) or not self.best_model_monitor:
+            raise ValueError("best_model_monitor must be a non-empty string.")
+
+    def _best_model_initial_score(self) -> float:
+        if self.best_model_mode == 'min':
+            return float('inf')
+
+        return float('-inf')
+
+    def _is_better_best_model_score(self, score: float) -> bool:
+        if self.best_model_mode == 'min':
+            return score < self.best_model_score
+
+        return score > self.best_model_score
+
+    def _extract_best_model_score(self, logs: Dict[str, float]) -> float:
+        if self.best_model_monitor not in logs:
+            raise KeyError(
+                f"best_model_monitor '{self.best_model_monitor}' was not found in validation logs."
+            )
+
+        return float(logs[self.best_model_monitor])
+
     def save_checkpoint(
         self,
         epoch: int,
@@ -385,8 +428,14 @@ class LLMTrainer(Trainer):
             self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
 
         self.history = checkpoint['history']
-        val_history = self.history.get('val_loss', [])
-        self.best_val_loss = min(val_history) if val_history else float('inf')
+        monitor_history = self.history.get(self.best_model_monitor, [])
+        if monitor_history:
+            if self.best_model_mode == 'min':
+                self.best_model_score = min(monitor_history)
+            else:
+                self.best_model_score = max(monitor_history)
+        else:
+            self.best_model_score = self._best_model_initial_score()
 
         loader_length = max(len(self.train_loader), 1)
         global_step = checkpoint.get('global_step')
@@ -1006,20 +1055,6 @@ class LLMTrainer(Trainer):
                 summary += f" | val_sequence_exact_match: {val_metrics['sequence_exact_match']:.4f}"
             tqdm.write(summary)
 
-        current_lr = self.optimizer.param_groups[0]['lr']
-        if self.best_model_path and self.rank == 0 and val_metrics['loss'] < self.best_val_loss:
-            self.best_val_loss = val_metrics['loss']
-            torch.save(self.model_module.state_dict(), self.best_model_path)
-
-        self._step_scheduler(val_metrics)
-        current_lr = self.optimizer.param_groups[0]['lr']
-        self._update_history(
-            epoch_progress=epoch_progress,
-            global_step=global_step,
-            train_metrics=train_metrics,
-            val_metrics=val_metrics
-        )
-
         logs = {
             'epoch': epoch_progress,
             'step': global_step,
@@ -1036,8 +1071,22 @@ class LLMTrainer(Trainer):
             'val_sequence_exact_match': val_metrics['sequence_exact_match'],
             'val_generation_token_acc': val_metrics['generation_token_acc'],
             'val_sequence_length_match': val_metrics['sequence_length_match'],
-            'learning_rate': current_lr
+            'learning_rate': self.optimizer.param_groups[0]['lr']
         }
+
+        monitored_score = self._extract_best_model_score(logs)
+        if self.best_model_path and self.rank == 0 and self._is_better_best_model_score(monitored_score):
+            self.best_model_score = monitored_score
+            torch.save(self.model_module.state_dict(), self.best_model_path)
+
+        self._step_scheduler(val_metrics)
+        logs['learning_rate'] = self.optimizer.param_groups[0]['lr']
+        self._update_history(
+            epoch_progress=epoch_progress,
+            global_step=global_step,
+            train_metrics=train_metrics,
+            val_metrics=val_metrics
+        )
         self.log_csv(logs)
         if self.save_ckpt:
             self.save_checkpoint(

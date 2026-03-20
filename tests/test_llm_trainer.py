@@ -446,6 +446,85 @@ def test_llm_trainer_saves_checkpoints_on_step_validation_events() -> None:
         shutil.rmtree(logging_dir, ignore_errors=True)
 
 
+def test_llm_trainer_can_save_best_model_using_val_jepa_loss() -> None:
+    logging_dir = _build_logging_dir()
+    try:
+        model = LLMJEPATransformer(
+            config=TransformerConfig(
+                vocab_size=64,
+                pad_token_id=0,
+                pred_token_id=9,
+                max_seq_len=32,
+                num_layers=1,
+                num_heads=2,
+                embed_dim=8,
+                dropout=0.0,
+                task_mode='jepa'
+            )
+        )
+        train_dataset = PackedExampleDataset([
+            _build_jepa_example(0),
+            _build_jepa_example(2)
+        ])
+        val_dataset = PackedExampleDataset([_build_jepa_example(4)])
+        test_dataset = PackedExampleDataset([_build_jepa_example(6)])
+        trainer = LLMTrainer(
+            model=model,
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            test_dataset=test_dataset,
+            task_mode='jepa',
+            batch_size=1,
+            best_model_monitor='val_jepa_loss',
+            best_model_mode='min',
+            criterion={'name': 'llm_jepa_loss', 'kwargs': {'lambda_jepa': 0.25}},
+            optimizer={'name': 'adam', 'kwargs': {'lr': 1e-3}},
+            num_epochs=1,
+            eval_strategy='steps',
+            eval_steps=1,
+            logging_dir=str(logging_dir),
+            progress_bar=False,
+            save_best=True,
+            save_ckpt=False
+        )
+
+        validation_events = [
+            {
+                'loss': 0.5,
+                'ar_loss': 0.49,
+                'jepa_loss': 0.30,
+                'token_acc': 0.2,
+                'metric': 0.2,
+                'sequence_exact_match': 0.0,
+                'generation_token_acc': 0.0,
+                'sequence_length_match': 0.0
+            },
+            {
+                'loss': 0.6,
+                'ar_loss': 0.59,
+                'jepa_loss': 0.10,
+                'token_acc': 0.2,
+                'metric': 0.2,
+                'sequence_exact_match': 0.0,
+                'generation_token_acc': 0.0,
+                'sequence_length_match': 0.0
+            }
+        ]
+
+        with patch.object(trainer, '_run_validation_loop', side_effect=validation_events):
+            with patch('src.engine.llm_trainer.torch.save', wraps=torch.save) as save_mock:
+                history, _ = trainer.train()
+
+        assert history['val_loss'] == [0.5, 0.6]
+        assert history['val_jepa_loss'] == [0.3, 0.1]
+        assert trainer.best_model_score == 0.1
+        assert trainer.best_model_path is not None
+        assert Path(trainer.best_model_path).exists()
+        assert save_mock.call_count == 2
+    finally:
+        shutil.rmtree(logging_dir, ignore_errors=True)
+
+
 def test_llm_trainer_resumes_from_step_based_checkpoint() -> None:
     logging_dir = _build_logging_dir()
     try:

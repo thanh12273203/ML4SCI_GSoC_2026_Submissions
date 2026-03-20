@@ -1,4 +1,3 @@
-import gzip
 import json
 import random
 import subprocess
@@ -559,83 +558,6 @@ class DatasetPacker:
         }
 
         return example
-
-    def pack_records(
-        self,
-        records: Sequence[EquationRecord],
-        output_dir: str,
-        num_samples: Optional[int] = None,
-        shard_size: Optional[int] = None,
-        max_equations: Optional[int] = None
-    ) -> Dict[str, Any]:
-        output_path = Path(output_dir)
-        output_path.mkdir(parents=True, exist_ok=True)
-        num_samples = num_samples if num_samples is not None else self.config.num_samples_per_equation
-        shard_size = shard_size if shard_size is not None else self.config.shard_size
-
-        selected_records = list(records)
-        if max_equations is not None:
-            selected_records = selected_records[:max_equations]
-
-        shard = []
-        shard_index = 0
-
-        jepa_lengths = []
-        symreg_lengths = []
-        numeric_token_histogram = {}
-        scaling_summary = {}
-
-        for record in selected_records:
-            example = self.build_example(
-                record=record,
-                num_samples=num_samples,
-                numeric_token_histogram=numeric_token_histogram,
-            )
-            shard.append(example)
-            jepa_lengths.append(len(example['jepa']['input_ids']))
-            symreg_lengths.append(len(example['symreg']['input_ids']))
-            scaling_summary[record.equation_id] = example['scaling']
-
-            if len(shard) >= shard_size:
-                self._write_shard(shard, output_path, shard_index)
-                shard_index += 1
-                shard = []
-
-        if shard:
-            self._write_shard(shard, output_path, shard_index)
-            shard_index += 1
-
-        stats = {
-            'num_examples': len(selected_records),
-            'num_shards': shard_index,
-            'jepa_input_length': _distribution_stats(jepa_lengths),
-            'symreg_input_length': _distribution_stats(symreg_lengths),
-            'numeric_token_histogram': dict(sorted(numeric_token_histogram.items())),
-            'scaling_summary': scaling_summary,
-        }
-        return stats
-
-    def _write_shard(self, shard: Sequence[Dict[str, Any]], output_dir: Path, shard_index: int) -> None:
-        if self.config.output_format == 'jsonl_gz':
-            shard_path = output_dir / f'shard_{shard_index:04d}.jsonl.gz'
-            with gzip.open(shard_path, 'wt', encoding='utf-8') as handle:
-                for example in shard:
-                    handle.write(json.dumps(example) + '\n')
-
-            return
-
-        if self.config.output_format == 'pt':
-            try:
-                import torch
-            except ImportError as exc:
-                raise ImportError("torch is required for pt output format") from exc
-            
-            shard_path = output_dir / f'shard_{shard_index:04d}.pt'
-            torch.save(list(shard), shard_path)
-            return
-
-        raise ValueError(f"Unsupported output format: {self.config.output_format}")
-
 
 def get_git_commit_hash() -> Optional[str]:
     try:

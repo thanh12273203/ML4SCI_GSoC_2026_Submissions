@@ -44,6 +44,8 @@ train:
   eval_strategy: 'steps'
   eval_steps: 10000
   progress_bar: true
+  best_model_monitor: 'val_jepa_loss'
+  best_model_mode: 'min'
   save_best: true
   save_ckpt: true
   save_fig: true
