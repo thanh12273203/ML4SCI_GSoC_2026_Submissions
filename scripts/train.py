@@ -17,7 +17,7 @@ from src.utils import (
     set_seed,
     setup_ddp
 )
-from src.utils.data import build_datasets
+from src.utils.data import FeynmanDataset, materialize_row_splits
 from src.utils.viz import (
     plot_eval_metrics,
     plot_generation_length_comparison,
@@ -33,6 +33,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--checkpoint-path', type=str, default=None, help="Optional checkpoint to resume trainer state.")
     parser.add_argument('--metadata-path', type=str, default=None, help="Optional override for the equation metadata path.")
     parser.add_argument('--data-root', type=str, default=None, help="Optional override for the raw equation-file directory.")
+    parser.add_argument('--split-root', type=str, default=None, help="Optional override for the row-split root directory.")
     return parser.parse_args()
 
 
@@ -67,7 +68,8 @@ def main(
     config_path: str,
     checkpoint_path: str = None,
     metadata_path: str = None,
-    data_root: str = None
+    data_root: str = None,
+    split_root: str = None
 ) -> None:
     set_seed(seed)
     if world_size > 1:
@@ -83,6 +85,8 @@ def main(
             data_section['metadata_path'] = metadata_path
         if data_root is not None:
             data_section['data_root'] = data_root
+        if split_root is not None:
+            data_section['split_root'] = split_root
         if checkpoint_path is not None:
             train_section['checkpoint_path'] = checkpoint_path
 
@@ -101,15 +105,45 @@ def main(
         )
         train_config = build_train_config(train_section)
         device = torch.device(f'cuda:{rank}' if torch.cuda.is_available() else 'cpu')
-
-        train_dataset, val_dataset, test_dataset = build_datasets(
+        resolved_data_root = str(data_section['data_root'])
+        resolved_split_root = Path(
+            data_section.get(
+                'split_root',
+                Path(resolved_data_root).parent / f'{Path(resolved_data_root).name}_splits'
+            )
+        )
+        materialize_row_splits(
             metadata_path=str(data_section['metadata_path']),
-            data_dir=str(data_section['data_root']),
+            source_data_dir=resolved_data_root,
+            output_root_dir=str(resolved_split_root),
+            split_ratio=tuple(data_section.get('split_ratio', (0.8, 0.1, 0.1))),
+            seed=tokenizer_config.random_seed,
+            max_variables=tokenizer_config.max_variables,
+            overwrite=bool(data_section.get('overwrite_splits', False))
+        )
+        train_dataset = FeynmanDataset(
+            dataset_dir=str(resolved_split_root / 'train'),
+            metadata_path=str(data_section['metadata_path']),
             config=tokenizer_config,
             vocab=vocab,
             task_mode=task_mode,
             num_samples=data_section.get('num_samples'),
-            split_ratio=tuple(data_section.get('split_ratio', (0.8, 0.1, 0.1)))
+        )
+        val_dataset = FeynmanDataset(
+            dataset_dir=str(resolved_split_root / 'val'),
+            metadata_path=str(data_section['metadata_path']),
+            config=tokenizer_config,
+            vocab=vocab,
+            task_mode=task_mode,
+            num_samples=data_section.get('num_samples'),
+        )
+        test_dataset = FeynmanDataset(
+            dataset_dir=str(resolved_split_root / 'test'),
+            metadata_path=str(data_section['metadata_path']),
+            config=tokenizer_config,
+            vocab=vocab,
+            task_mode=task_mode,
+            num_samples=data_section.get('num_samples'),
         )
 
         model = LLMJEPATransformer(config=model_config).to(device)
@@ -158,7 +192,8 @@ if __name__ == '__main__':
                 args.config_path,
                 args.checkpoint_path,
                 args.metadata_path,
-                args.data_root
+                args.data_root,
+                args.split_root
             ),
             nprocs=world_size
         )
@@ -170,5 +205,6 @@ if __name__ == '__main__':
             config_path=args.config_path,
             checkpoint_path=args.checkpoint_path,
             metadata_path=args.metadata_path,
-            data_root=args.data_root
+            data_root=args.data_root,
+            split_root=args.split_root
         )

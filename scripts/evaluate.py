@@ -21,8 +21,9 @@ from src.utils import (
 )
 from src.utils.data import (
     ExpressionTokenizer,
+    FeynmanDataset,
     Vocab,
-    build_datasets,
+    materialize_row_splits,
 )
 from src.utils.viz import plot_eval_metrics, plot_generation_length_comparison
 
@@ -35,6 +36,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--task-mode', choices=('jepa', 'symreg'), default=None, help="Optional evaluation-mode override.")
     parser.add_argument('--metadata-path', type=str, default=None, help="Optional override for the equation metadata workbook path.")
     parser.add_argument('--data-root', type=str, default=None, help="Optional override for the raw equation-file directory.")
+    parser.add_argument('--split-root', type=str, default=None, help="Optional override for the row-split root directory.")
     return parser.parse_args()
 
 
@@ -52,14 +54,30 @@ def _build_trainer(
         task_mode=task_mode,
         vocab=vocab
     )
-    train_dataset, val_dataset, test_dataset = build_datasets(
+    split_root = Path(str(data_section['split_root']))
+    train_dataset = FeynmanDataset(
+        dataset_dir=str(split_root / 'train'),
         metadata_path=str(data_section['metadata_path']),
-        data_dir=str(data_section['data_root']),
         config=tokenizer_config,
         vocab=vocab,
         task_mode=task_mode,
         num_samples=data_section.get('num_samples'),
-        split_ratio=tuple(data_section.get('split_ratio', (0.8, 0.1, 0.1)))
+    )
+    val_dataset = FeynmanDataset(
+        dataset_dir=str(split_root / 'val'),
+        metadata_path=str(data_section['metadata_path']),
+        config=tokenizer_config,
+        vocab=vocab,
+        task_mode=task_mode,
+        num_samples=data_section.get('num_samples'),
+    )
+    test_dataset = FeynmanDataset(
+        dataset_dir=str(split_root / 'test'),
+        metadata_path=str(data_section['metadata_path']),
+        config=tokenizer_config,
+        vocab=vocab,
+        task_mode=task_mode,
+        num_samples=data_section.get('num_samples'),
     )
     model = LLMJEPATransformer(config=model_config).to(device)
     trainer = LLMTrainer(
@@ -187,7 +205,8 @@ def main(
     model_path: str,
     task_mode_override: str = None,
     metadata_path: str = None,
-    data_root: str = None
+    data_root: str = None,
+    split_root: str = None
 ) -> None:
     set_seed(seed)
     if world_size > 1:
@@ -203,6 +222,8 @@ def main(
             data_section['metadata_path'] = metadata_path
         if data_root is not None:
             data_section['data_root'] = data_root
+        if split_root is not None:
+            data_section['split_root'] = split_root
 
         task_mode = task_mode_override if task_mode_override is not None else train_section.get('task_mode', 'jepa')
         tokenizer_config = load_tokenizer_config(data_config=data_section, seed=seed)
@@ -214,6 +235,23 @@ def main(
         )
         train_config = build_train_config(train_section)
         device = torch.device(f'cuda:{rank}' if torch.cuda.is_available() else 'cpu')
+        resolved_data_root = str(data_section['data_root'])
+        resolved_split_root = Path(
+            data_section.get(
+                'split_root',
+                Path(resolved_data_root).parent / f'{Path(resolved_data_root).name}_splits'
+            )
+        )
+        data_section['split_root'] = str(resolved_split_root)
+        materialize_row_splits(
+            metadata_path=str(data_section['metadata_path']),
+            source_data_dir=resolved_data_root,
+            output_root_dir=str(resolved_split_root),
+            split_ratio=tuple(data_section.get('split_ratio', (0.8, 0.1, 0.1))),
+            seed=tokenizer_config.random_seed,
+            max_variables=tokenizer_config.max_variables,
+            overwrite=bool(data_section.get('overwrite_splits', False))
+        )
 
         trainer, test_dataset = _build_trainer(
             model_section=model_section,
@@ -295,7 +333,8 @@ if __name__ == '__main__':
                 args.model_path,
                 args.task_mode,
                 args.metadata_path,
-                args.data_root
+                args.data_root,
+                args.split_root
             ),
             nprocs=world_size
         )
@@ -308,5 +347,6 @@ if __name__ == '__main__':
             model_path=args.model_path,
             task_mode_override=args.task_mode,
             metadata_path=args.metadata_path,
-            data_root=args.data_root
+            data_root=args.data_root,
+            split_root=args.split_root
         )

@@ -1,7 +1,9 @@
 import json
 import random
+import shutil
 import subprocess
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -607,3 +609,255 @@ def _distribution_stats(values: Sequence[int]) -> Dict[str, float]:
         'max': int(np.max(arr)),
         'mean': float(np.mean(arr)),
     }
+
+
+def materialize_row_splits(
+    metadata_path: str,
+    source_data_dir: str,
+    output_root_dir: str,
+    split_ratio: Tuple[float, float, float] = (0.8, 0.1, 0.1),
+    seed: int = 0,
+    max_variables: int = 10,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """
+    Materialize row-level train/val/test splits on disk.
+
+    Parameters
+    ----------
+    metadata_path: str
+        Path to the metadata workbook or CSV.
+    source_data_dir: str
+        Directory containing the original equation files.
+    output_root_dir: str
+        Directory under which `train/`, `val/`, and `test/` will be written.
+    split_ratio: Tuple[float, float, float]
+        Train, validation, and test ratios.
+    seed: int
+        Base random seed used for deterministic row splitting.
+    max_variables: int
+        Maximum number of variables allowed when loading metadata records.
+    overwrite: bool
+        Whether to delete and recreate an existing split directory.
+
+    Returns
+    -------
+    Dict[str, Any]
+        Manifest describing the materialized split directories and per-file row
+        counts.
+    """
+    _validate_split_ratio(split_ratio)
+
+    source_root = Path(source_data_dir)
+    if not source_root.exists():
+        raise FileNotFoundError(f"source_data_dir does not exist: {source_root}")
+    if not source_root.is_dir():
+        raise NotADirectoryError(f"source_data_dir is not a directory: {source_root}")
+
+    output_root = Path(output_root_dir)
+    split_dirs = {
+        'train': output_root / 'train',
+        'val': output_root / 'val',
+        'test': output_root / 'test',
+    }
+    manifest_path = output_root / 'split_manifest.json'
+
+    if output_root.exists():
+        if overwrite:
+            shutil.rmtree(output_root)
+        elif all(path.is_dir() for path in split_dirs.values()):
+            if manifest_path.exists():
+                with manifest_path.open('r', encoding='utf-8') as handle:
+                    return json.load(handle)
+
+            for split_dir in split_dirs.values():
+                for child_path in split_dir.iterdir():
+                    if child_path.is_file():
+                        child_path.unlink()
+                    elif child_path.is_dir():
+                        shutil.rmtree(child_path)
+        else:
+            raise ValueError(
+                f"output_root_dir already exists but does not contain a complete split layout: {output_root}"
+            )
+
+    output_root.mkdir(parents=True, exist_ok=True)
+    for split_dir in split_dirs.values():
+        split_dir.mkdir(parents=True, exist_ok=True)
+
+    sample_reader = SampleTableReader(data_root=str(source_root))
+    all_records = load_equation_records(metadata_path, max_variables=max_variables)
+    split_file_counts = []
+    seen_output_names = set()
+
+    for record in all_records:
+        try:
+            source_path = sample_reader.resolve_data_file(record)
+        except FileNotFoundError:
+            continue
+
+        output_name = source_path.name
+        if output_name in seen_output_names:
+            raise ValueError(
+                f"Duplicate resolved filename detected while materializing splits: {output_name}"
+            )
+        seen_output_names.add(output_name)
+
+        row_references = np.asarray(
+            sample_reader.get_valid_row_references(record),
+            dtype=np.int64,
+        )
+        split_indices = _split_row_references(
+            row_references=row_references,
+            split_ratio=split_ratio,
+            seed=_stable_split_seed(seed=seed, identifier=record.equation_id),
+        )
+
+        output_paths = {
+            split_name: split_dir / output_name
+            for split_name, split_dir in split_dirs.items()
+        }
+        if source_path.suffix.lower() == '.parquet':
+            _write_split_parquet_files(
+                source_path=source_path,
+                output_paths=output_paths,
+                split_indices=split_indices,
+            )
+        else:
+            _write_split_delimited_files(
+                source_path=source_path,
+                output_paths=output_paths,
+                split_row_offsets=split_indices,
+            )
+
+        split_file_counts.append(
+            {
+                'equation_id': record.equation_id,
+                'source_file': str(source_path),
+                'output_name': output_name,
+                'original_row_count': int(row_references.size),
+                'train_row_count': int(split_indices['train'].size),
+                'val_row_count': int(split_indices['val'].size),
+                'test_row_count': int(split_indices['test'].size),
+            }
+        )
+
+    data_files = {
+        path.resolve()
+        for path in source_root.iterdir()
+        if path.is_file()
+    }
+    matched_source_files = {Path(entry['source_file']).resolve() for entry in split_file_counts}
+    unknown_files = sorted(str(path) for path in data_files - matched_source_files)
+    if unknown_files:
+        raise ValueError(
+            f"source_data_dir contains files that do not map to metadata records: {unknown_files}"
+        )
+
+    manifest = {
+        'metadata_path': str(Path(metadata_path)),
+        'source_data_dir': str(source_root),
+        'output_root_dir': str(output_root),
+        'split_ratio': list(split_ratio),
+        'seed': int(seed),
+        'splits': {name: str(path) for name, path in split_dirs.items()},
+        'files': split_file_counts,
+    }
+    with manifest_path.open('w', encoding='utf-8') as handle:
+        json.dump(manifest, handle, indent=4, sort_keys=True)
+
+    return manifest
+
+
+def _validate_split_ratio(split_ratio: Tuple[float, float, float]) -> None:
+    if len(split_ratio) != 3:
+        raise ValueError('split_ratio must contain exactly three values: train, val, test.')
+    if any(ratio <= 0.0 for ratio in split_ratio):
+        raise ValueError('split_ratio values must all be positive.')
+
+    ratio_sum = float(sum(split_ratio))
+    if not np.isclose(ratio_sum, 1.0):
+        raise ValueError('split_ratio must sum to 1.0.')
+
+
+def _compute_split_counts(
+    num_rows: int,
+    split_ratio: Tuple[float, float, float],
+) -> np.ndarray:
+    if num_rows < 3:
+        raise ValueError('At least 3 valid rows are required to create train/val/test splits.')
+
+    scaled_counts = np.asarray(split_ratio, dtype=np.float64) * num_rows
+    split_counts = np.floor(scaled_counts).astype(np.int64)
+    fractional_parts = scaled_counts - split_counts
+
+    remainder = int(num_rows - int(split_counts.sum()))
+    for index in np.argsort(-fractional_parts)[:remainder]:
+        split_counts[int(index)] += 1
+
+    zero_splits = [index for index, count in enumerate(split_counts) if int(count) == 0]
+    for split_index in zero_splits:
+        donor_index = int(np.argmax(split_counts))
+        if int(split_counts[donor_index]) <= 1:
+            raise ValueError('Unable to allocate at least one row to every split.')
+
+        split_counts[donor_index] -= 1
+        split_counts[split_index] += 1
+
+    return split_counts
+
+
+def _split_row_references(
+    row_references: np.ndarray,
+    split_ratio: Tuple[float, float, float],
+    seed: int,
+) -> Dict[str, np.ndarray]:
+    split_counts = _compute_split_counts(
+        num_rows=int(row_references.size),
+        split_ratio=split_ratio,
+    )
+    rng = np.random.default_rng(seed)
+    shuffled_indices = np.array(row_references, copy=True)
+    rng.shuffle(shuffled_indices)
+
+    train_count, val_count, test_count = [int(count) for count in split_counts]
+    return {
+        'train': shuffled_indices[:train_count],
+        'val': shuffled_indices[train_count:train_count + val_count],
+        'test': shuffled_indices[train_count + val_count:train_count + val_count + test_count],
+    }
+
+
+def _stable_split_seed(seed: int, identifier: str) -> int:
+    digest = sha256(identifier.encode('utf-8')).digest()
+    hashed_value = int.from_bytes(digest[:8], byteorder='big', signed=False)
+    return int(seed) + hashed_value
+
+
+def _write_split_delimited_files(
+    source_path: Path,
+    output_paths: Dict[str, Path],
+    split_row_offsets: Dict[str, np.ndarray],
+) -> None:
+    with source_path.open('r', encoding='utf-8') as source_handle:
+        for split_name, output_path in output_paths.items():
+            with output_path.open('w', encoding='utf-8') as output_handle:
+                for row_offset in split_row_offsets[split_name]:
+                    source_handle.seek(int(row_offset))
+                    line = source_handle.readline()
+                    if line == '':
+                        raise ValueError(
+                            f"Failed to read row offset {row_offset} from {source_path} while materializing {split_name}."
+                        )
+                    output_handle.write(line)
+
+
+def _write_split_parquet_files(
+    source_path: Path,
+    output_paths: Dict[str, Path],
+    split_indices: Dict[str, np.ndarray],
+) -> None:
+    frame = pd.read_parquet(source_path)
+    for split_name, output_path in output_paths.items():
+        split_frame = frame.iloc[split_indices[split_name].tolist()]
+        split_frame.to_parquet(output_path, index=False)

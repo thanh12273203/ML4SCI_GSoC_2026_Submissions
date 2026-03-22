@@ -11,4 +11,5 @@ from .get_config import (
     load_tokenizer_config,
     load_yaml_config
 )
+from .inference import run_symreg_inference
 from .multigpu import set_seed, setup_ddp, cleanup_ddp
