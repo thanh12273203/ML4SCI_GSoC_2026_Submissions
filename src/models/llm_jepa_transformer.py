@@ -240,7 +240,7 @@ class LLMJEPATransformer(nn.Module):
         [LLM-JEPA: Large Language Models Meet Joint Embedding Predictive Architectures](https://arxiv.org/abs/2509.14252).
         *arXiv preprint arXiv:2509.14252*, 2025.
 
-        Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N Gomez, Ã…Âukasz Kaiser, and Illia Polosukhin.
+        Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N Gomez, Lukasz Kaiser, and Illia Polosukhin.
         [Attention Is All You Need](https://arxiv.org/abs/1706.03762).
         *Advances in Neural Information Processing Systems*, 30, 2017.
     """

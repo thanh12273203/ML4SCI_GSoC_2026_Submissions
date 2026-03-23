@@ -33,6 +33,11 @@ class FeynmanDataset(Dataset):
     records: Sequence[EquationRecord], optional
         Preselected equation records to expose through this dataset. When not
         provided, all records resolvable under `dataset_dir` are used.
+
+    ..References::
+        Silviu-Marian Udrescu and Max Tegmark.
+        [AI Feynman: a Physics-Inspired Method for Symbolic Regression](https://www.science.org/doi/full/10.1126/sciadv.aay2631).
+        *Science advances*, 6(16):eaay2631, 2020.
     """
     def __init__(
         self,
@@ -290,6 +295,8 @@ class FeynmanDataset(Dataset):
         self.epoch_steps = None
         self._epoch_step_record_indices = None
         self._epoch_row_references = None
+
+        
 def _match_records_to_data_dir(
     records: Sequence[EquationRecord],
     data_dir: Path,

@@ -1,8 +1,8 @@
 from pathlib import Path
 from typing import Dict, Optional, Sequence, Tuple
 
-import numpy as np
 import matplotlib.pyplot as plt
+import numpy as np
 
 
 def _save_or_show(path: Optional[str]) -> None:
@@ -21,6 +21,18 @@ def _history_axis(history: Dict[str, Sequence[float]]) -> Tuple[Sequence[float],
         return history.get('step', []), "Validation Step"
 
     return history.get('epoch', []), "Epoch"
+
+
+def _offset_history_axis(
+    axis_values: Sequence[float],
+    axis_label: str,
+    offset: int
+) -> Sequence[float]:
+    if axis_label != 'Validation Step' or int(offset) == 0:
+        return axis_values
+
+    shifted_axis = np.asarray(axis_values, dtype=np.float64) + int(offset)
+    return shifted_axis.tolist()
 
 
 def plot_eval_metrics(metrics: Dict[str, float], save_fig: Optional[str] = None) -> None:
@@ -61,6 +73,7 @@ def plot_generation_length_comparison(
 def plot_symreg_history_comparison(
     pretrained_history: Dict[str, Sequence[float]],
     scratch_history: Dict[str, Sequence[float]],
+    pretrained_steps: int = 0,
     save_fig: Optional[str] = None
 ) -> None:
     """
@@ -72,11 +85,19 @@ def plot_symreg_history_comparison(
         Training history for the model initialized from pretraining.
     scratch_history: Dict[str, Sequence[float]]
         Training history for the model trained from scratch.
+    pretrained_steps: int
+        Number of JEPA pretraining optimizer steps to add to the pretrained
+        symbolic-regression history when the x-axis is validation steps.
     save_fig: str, optional
         Output path. If omitted, the figure is shown and then closed.
     """
     pretrained_axis, pretrained_label = _history_axis(pretrained_history)
     scratch_axis, scratch_label = _history_axis(scratch_history)
+    pretrained_axis = _offset_history_axis(
+        axis_values=pretrained_axis,
+        axis_label=pretrained_label,
+        offset=pretrained_steps
+    )
     axis_label = pretrained_label if pretrained_label == scratch_label else "Validation Event"
 
     figure, axes = plt.subplots(2, 2, figsize=(12, 8))
