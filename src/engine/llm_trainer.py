@@ -1,6 +1,4 @@
-import csv
 import os
-from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -13,7 +11,6 @@ from torch.distributed import (
     get_world_size, is_available, is_initialized
 )
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 
@@ -345,112 +342,6 @@ class LLMTrainer(Trainer):
         self._resume_global_step = 0
         self._resume_batch_offset = 0
         self._resume_epoch_state = None
-
-    @property
-    def model_module(self) -> nn.Module:
-        return self.model.module if isinstance(self.model, DDP) else self.model
-
-    def _resolve_device(self, device: Optional[Union[torch.device, int]]) -> torch.device:
-        if device is None:
-            if torch.cuda.is_available():
-                return torch.device(f'cuda:{self.rank}')
-
-            return torch.device('cpu')
-
-        if isinstance(device, int):
-            return torch.device(f'cuda:{device}')
-
-        return device
-
-    def _get_next_run_index(self) -> str:
-        return f'pid{os.getpid()}_{datetime.now().strftime("%Y%m%d-%H%M%S")}'
-
-    def _validate_eval_config(self) -> None:
-        if self.eval_strategy not in {'epoch', 'steps'}:
-            raise ValueError("eval_strategy must be either 'epoch' or 'steps'.")
-        if self.eval_strategy == 'steps' and int(self.eval_steps) <= 0:
-            raise ValueError("eval_steps must be greater than 0 when eval_strategy='steps'.")
-
-    def _validate_best_model_config(self) -> None:
-        if self.best_model_mode not in {'min', 'max'}:
-            raise ValueError("best_model_mode must be either 'min' or 'max'.")
-        if not isinstance(self.best_model_monitor, str) or not self.best_model_monitor:
-            raise ValueError("best_model_monitor must be a non-empty string.")
-
-    def _best_model_initial_score(self) -> float:
-        if self.best_model_mode == 'min':
-            return float('inf')
-
-        return float('-inf')
-
-    def _is_better_best_model_score(self, score: float) -> bool:
-        if self.best_model_mode == 'min':
-            return score < self.best_model_score
-
-        return score > self.best_model_score
-
-    def _extract_best_model_score(self, logs: Dict[str, float]) -> float:
-        if self.best_model_monitor not in logs:
-            raise KeyError(
-                f"best_model_monitor '{self.best_model_monitor}' was not found in validation logs."
-            )
-
-        return float(logs[self.best_model_monitor])
-
-    def save_checkpoint(
-        self,
-        epoch: int,
-        global_step: Optional[int] = None,
-        epoch_progress: Optional[float] = None,
-        epoch_state: Optional[Dict[str, float]] = None
-    ) -> None:
-        model_state = self.model_module.state_dict()
-        if self.checkpoint_path and self.rank == 0:
-            checkpoint = {
-                'run_name': self.run_name,
-                'epoch': epoch,
-                'global_step': int(global_step) if global_step is not None else None,
-                'epoch_progress': float(epoch_progress) if epoch_progress is not None else None,
-                'epoch_state': dict(epoch_state) if epoch_state is not None else None,
-                'model_state_dict': model_state,
-                'optimizer_state_dict': self.optimizer.state_dict(),
-                'scheduler_state_dict': self.scheduler.state_dict() if self.scheduler else None,
-                'history': self.history
-            }
-            torch.save(checkpoint, self.checkpoint_path)
-
-    def load_checkpoint(self, checkpoint_path: str) -> None:
-        checkpoint = torch.load(checkpoint_path, map_location=self.device)
-        self._set_logging_paths(checkpoint['run_name'])
-        self.model_module.load_state_dict(checkpoint['model_state_dict'])
-        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        if self.scheduler is not None and checkpoint['scheduler_state_dict'] is not None:
-            self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
-
-        self.history = checkpoint['history']
-        monitor_history = self.history.get(self.best_model_monitor, [])
-        if monitor_history:
-            if self.best_model_mode == 'min':
-                self.best_model_score = min(monitor_history)
-            else:
-                self.best_model_score = max(monitor_history)
-        else:
-            self.best_model_score = self._best_model_initial_score()
-
-        loader_length = max(len(self.train_loader), 1)
-        global_step = checkpoint.get('global_step')
-        if global_step is None:
-            self.start_epoch = checkpoint['epoch'] + 1
-            self._resume_global_step = self.start_epoch * loader_length
-            self._resume_batch_offset = 0
-            self._resume_epoch_state = None
-        else:
-            self._resume_global_step = int(global_step)
-            self.start_epoch = self._resume_global_step // loader_length
-            self._resume_batch_offset = self._resume_global_step % loader_length
-            self._resume_epoch_state = checkpoint.get('epoch_state')
-
-        self._log_header_written = os.path.exists(self.logging_path) and os.path.getsize(self.logging_path) > 0
 
     def _set_model_task_mode(self) -> None:
         if hasattr(self.model_module, 'task_mode'):
@@ -1097,50 +988,6 @@ class LLMTrainer(Trainer):
             )
             
         return logs
-
-    def _step_scheduler(self, val_metrics: Dict[str, float]) -> None:
-        if self.scheduler is None:
-            return
-        if isinstance(self.scheduler, ReduceLROnPlateau):
-            self.scheduler.step(val_metrics['loss'])
-            return
-
-        self.scheduler.step()
-
-    def _run_validation_callbacks(
-        self,
-        epoch: int,
-        logs: Dict[str, float]
-    ) -> bool:
-        for callback in self.callbacks:
-            callback.on_epoch_end(epoch, trainer=self, logs=logs)
-
-        return any(getattr(callback, 'should_stop', False) for callback in self.callbacks)
-
-    def _should_run_step_validation(
-        self,
-        step: int,
-        total_steps: int
-    ) -> bool:
-        if self.eval_strategy != 'steps':
-            return False
-        if step == total_steps:
-            return True
-
-        return step % int(self.eval_steps) == 0
-
-    def log_csv(self, log_dict: Dict[str, float]) -> None:
-        if self.rank != 0:
-            return
-
-        write_header = not self._log_header_written
-        with open(self.logging_path, 'a', newline='') as csv_file:
-            writer = csv.DictWriter(csv_file, fieldnames=log_dict.keys())
-            if write_header:
-                writer.writeheader()
-                self._log_header_written = True
-
-            writer.writerow(log_dict)
 
     def train(self) -> Tuple[Dict[str, List[float]], nn.Module]:
         epoch = self.start_epoch

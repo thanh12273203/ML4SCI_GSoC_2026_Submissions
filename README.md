@@ -231,11 +231,11 @@ Current hyperparameters in [notebooks/02_symreg_specific_task.ipynb](notebooks/0
 - `num_layers = 6`
 - `num_heads = 8`
 - `embed_dim = 256`
-- feedforward width `= 1024`
+- `feedforward_dim = 1024`
 - `dropout = 0.1`
 - `max_seq_len = 2000`
 - `vocab_size = 161`
-- trainable parameters `= 4,821,153`
+- trainable parameters: `4,821,153`
 
 Training setup used in the notebook:
 
@@ -245,7 +245,7 @@ Training setup used in the notebook:
 - optimizer: `AdamW`
 - JEPA learning rate: `1e-4`
 - symbolic-regression learning rate: `1e-5`
-- scheduler: exponential decay with `gamma = 0.95`
+- exponential decay scheduler with `gamma = 0.95`
 - JEPA weight: `lambda_jepa = 1.0` in pretraining and `0` in symbolic regression
 - early stopping on `val_loss`
 
@@ -253,16 +253,7 @@ Training setup used in the notebook:
 
 ![JEPA Pretraining History](logs/jepa_pretraining/LLMJEPATransformer/output/pretraining_history.png)
 
-The corresponding CSV log is:
-
-This run trained for `114,000` optimizer steps before early stopping. At the final logged validation event:
-
-- `val_loss = 0.0136`
-- `val_ar_loss = 0.0131`
-- `val_jepa_loss = 0.00049`
-- `val_token_acc = 0.9926`
-
-The JEPA branch converged cleanly and the autoregressive branch remained strong under teacher-forced evaluation.
+This run trained for `114,000` optimizer steps before early stopping. The JEPA branch converged cleanly and the autoregressive branch remained strong under teacher-forced evaluation.
 
 ## Symbolic Regression: Pretrained vs Scratch
 
@@ -274,21 +265,13 @@ The model fine-tuned from JEPA converged much faster than the same architecture 
 
 ![JEPA-Initialized Symbolic Regression History](logs/symreg_from_jepa/LLMJEPATransformer/output/symreg_history.png)
 
-![JEPA-Initialized Token Confusion Matrix](logs/symreg_from_jepa/LLMJEPATransformer/output/confusion_matrix.png)
-
-![JEPA-Initialized Token Frequency Comparison](logs/symreg_from_jepa/LLMJEPATransformer/output/frequency_comparison.png)
-
-![JEPA-Initialized Sequence Length Comparison](logs/symreg_from_jepa/LLMJEPATransformer/output/length_comparison.png)
+More visualizations can be found at [logs/symreg_from_jepa/LLMJEPATransformer/output](logs/symreg_from_jepa/LLMJEPATransformer/output)
 
 ### Symbolic regression from scratch
 
 ![Scratch Symbolic Regression History](logs/symreg_from_scratch/LLMJEPATransformer/output/symreg_history.png)
 
-![Scratch Token Confusion Matrix](logs/symreg_from_scratch/LLMJEPATransformer/output/confusion_matrix.png)
-
-![Scratch Token Frequency Comparison](logs/symreg_from_scratch/LLMJEPATransformer/output/frequency_comparison.png)
-
-![Scratch Sequence Length Comparison](logs/symreg_from_scratch/LLMJEPATransformer/output/length_comparison.png)
+More visualizations can be found at [logs/symreg_from_scratch/LLMJEPATransformer/output](logs/symreg_from_scratch/LLMJEPATransformer/output)
 
 For the fair rerun, the scratch model was also trained with a symbolic-regression learning rate of `1e-4`, matching the JEPA-pretraining optimizer scale rather than the earlier `1e-5` fine-tuning setting.
 
