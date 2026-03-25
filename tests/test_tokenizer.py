@@ -13,12 +13,12 @@ from src.utils.data import (
 )
 
 
-CSV_PATH = Path('data/FeynmanEquations.xlsx')
+METADATA_PATH = Path('data/FeynmanEquations.xlsx')
 
 
 def test_expression_tokenization_all_formulas_no_throw():
     config = TokenizerConfig(max_variables=10, int_range=64)
-    records = load_equation_records(str(CSV_PATH), max_variables=config.max_variables)
+    records = load_equation_records(str(METADATA_PATH), max_variables=config.max_variables)
     vocab = Vocab.from_config(config=config, int_range=config.int_range)
     tokenizer = ExpressionTokenizer(config=config, vocab=vocab)
     for record in records:
@@ -30,7 +30,7 @@ def test_expression_tokenization_all_formulas_no_throw():
 
 def test_expression_tokenizer_deterministic_and_symbol_normalized():
     config = TokenizerConfig(max_variables=10, int_range=64)
-    record = load_equation_records(str(CSV_PATH), max_variables=config.max_variables)[0]
+    record = load_equation_records(str(METADATA_PATH), max_variables=config.max_variables)[0]
     vocab = Vocab.from_config(config=config, int_range=config.int_range)
     tokenizer = ExpressionTokenizer(config=config, vocab=vocab)
 
@@ -45,7 +45,7 @@ def test_expression_tokenizer_deterministic_and_symbol_normalized():
 
 def test_expression_decode_semantic_equivalence_subset():
     config = TokenizerConfig(max_variables=10, int_range=64)
-    records = load_equation_records(str(CSV_PATH), max_variables=config.max_variables)[:8]
+    records = load_equation_records(str(METADATA_PATH), max_variables=config.max_variables)[:8]
     tokenizer = ExpressionTokenizer(config=config, vocab=None)
 
     for record in records:
@@ -121,7 +121,7 @@ def test_out_of_range_values_are_clamped_to_edge_bins():
 
 def test_shared_bins_vs_per_field_bins_behavior():
     config = TokenizerConfig()
-    record = load_equation_records(str(CSV_PATH), max_variables=10)[1]
+    record = load_equation_records(str(METADATA_PATH), max_variables=10)[1]
     x = np.array(
         [
             [-2.0, 0.0],
@@ -165,7 +165,7 @@ def test_shared_bins_vs_per_field_bins_behavior():
 def test_scaling_from_domains_maps_bounds_to_unit_range():
     config = TokenizerConfig()
     tokenizer = FloatTokenizer(config)
-    record = load_equation_records(str(CSV_PATH), max_variables=10)[1]
+    record = load_equation_records(str(METADATA_PATH), max_variables=10)[1]
     assert record.variable_domains[0] is not None
 
     low, high = record.variable_domains[0]

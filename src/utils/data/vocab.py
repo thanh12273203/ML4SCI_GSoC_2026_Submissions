@@ -126,15 +126,30 @@ def _iter_metadata_rows(metadata_path: str) -> List[Dict[str, Any]]:
     raise ValueError(f"Unsupported metadata file type: {resolved_path}")
 
 
-def load_equation_records(csv_path: str, max_variables: int = 10) -> List[EquationRecord]:
-    records = []
-    csv_file = Path(csv_path)
+def load_equation_records(metadata_path: str, max_variables: int = 10) -> List[EquationRecord]:
+    """
+    Load equation metadata records from a supported metadata file.
 
-    rows = _iter_metadata_rows(str(csv_file))
+    Parameters
+    ----------
+    metadata_path: str
+        Path to the metadata file. Supported formats are CSV, XLSX, and XLSM.
+    max_variables: int
+        Maximum number of variables to inspect while inferring variable count.
+
+    Returns
+    -------
+    List[EquationRecord]
+        Parsed equation records suitable for dataset construction.
+    """
+    records = []
+    metadata_file = Path(metadata_path)
+
+    rows = _iter_metadata_rows(str(metadata_file))
     for idx, row in enumerate(rows):
         equation_id = _pick_first_key(
             row,
-            candidates=('equation_id', 'EquationID', 'ID', 'id', 'Filename', 'Number'),
+            candidates=('equation_id', 'EquationID', 'ID', 'id', 'Filename', 'Number')
         )
         if equation_id is None:
             equation_id = str(idx)

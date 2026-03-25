@@ -3,8 +3,7 @@ __pycache__/
 .pytest_cache/
 .vscode/
 checkpoints/
-data/*
-!data/.gitkeep
+Feynman_with_units*/
 docker/*
 venv/*
 AGENTS.md
